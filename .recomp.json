@@ -1,0 +1,61 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Syndicate Plus",
+  "wikidata": "Q121345120",
+  "system": "PC (DOS)",
+  "type": "recomp",
+  "original": {
+    "revision": "DOS Syndicate Plus (Syndicate with the American Revolt data disk), CD or digital release; English, French, Italian, Spanish and German installations"
+  },
+  "project": "Syndicate Plus 64bit",
+  "status": "released",
+  "targets": [
+    "Windows",
+    "macOS"
+  ],
+  "toolchain": "Own LE/LX loader and x86-to-C translator (tools/recomp.py)",
+  "approach": "The 32-bit DOS/4GW programs statically translated to C function by function, on a portable runtime that stands in for DOS, DPMI, the BIOS, VGA, timer, keyboard, mouse, Sound Blaster and AdLib",
+  "maintainers": [
+    {
+      "name": "Onur BUYUKCAGLAR",
+      "link": "https://github.com/Buyukcaglar"
+    }
+  ],
+  "links": [
+    {
+      "label": "PlayPorted",
+      "url": "https://playported.com/ports/2625-syndicate-plus/"
+    },
+    {
+      "label": "Quiver",
+      "url": "https://quiverlauncher.com/apps/syndicate-plus-synd-mac"
+    },
+    {
+      "label": "RecompLauncher",
+      "url": "https://recomplauncher.com"
+    },
+    {
+      "label": "RecompStore developer page",
+      "url": "https://recompstore.com/dev/buyukcaglar"
+    }
+  ],
+  "launchers": [
+    {
+      "path": "recomplauncher.json",
+      "format": "RecompLauncher"
+    },
+    {
+      "path": "launcher/launcher.json",
+      "format": "sp00nznet recomp-launcher"
+    }
+  ],
+  "tags": [
+    "bullfrog",
+    "syndicate",
+    "strategy",
+    "dos",
+    "1993",
+    "static-recompilation"
+  ],
+  "notes": "v1.0: Windows x64 (Windows 10 or later) and a signed, notarized universal macOS app (macOS 11 or later). The original game runs unchanged at its own pace, in a window or full screen. Tests play the games headless on an emulated clock and check pictures, files and sound."
+}
