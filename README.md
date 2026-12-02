@@ -122,7 +122,7 @@ animations and the menu transitions are shown from video files while the game pl
 its timing, its keys.  What the game draws over an animation (the intro's text in the game's language, menu
 text, the pointer) is drawn over the video.  Animations without a file play as before.
 
-**The ready-made pack**: [Syndicate Plus 64bit HD cutscenes on ModDB](https://www.moddb.com/games/syndicate/addons) has the 29 animations of both
+**The ready-made pack**: [Syndicate Plus 64bit HD cutscenes on ModDB](https://www.moddb.com/games/syndicate/addons/syndicate-plus-64bit-hd-cutscenes-4k-ai-upscale) has the 29 animations of both
 games, AI upscaled to 2880x2160.
 
 1. Download `Syndicate64-HD-Cutscenes-1.0.zip` there (about 310 MB).
