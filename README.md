@@ -31,10 +31,10 @@ the folder of your own Syndicate Plus installation (the one with `SYND.EXE`).
 - **[RecompLauncher](https://recomplauncher.com)**: install *Syndicate Plus 64bit* there, pick your game folder
   once and press Play.  It starts `Syndicate64.exe --game-dir <folder>`; its page for the game has the full
   screen setting and opens the saves, which are in `Save` beside the program.
-- **[sp00nznet's recomp-launcher](https://github.com/sp00nznet/recomp-launcher)** (Windows): from the next
-  tagged version on, the release has `Syndicate64-Installer-windows-x64.exe`.  Until then, in a checkout of this
-  repository, `launcher\setup.ps1 -Game "<folder>"` does the same by hand: it downloads the newest Windows
-  release into `play\` and writes `Syndicate Plus (recomp).cmd`, which starts it with your game folder.
+- **[sp00nznet's recomp-launcher](https://github.com/sp00nznet/recomp-launcher)** (Windows): `launcher/` holds
+  its description of this program.  In a checkout of this repository `launcher\setup.ps1 -Game "<folder>"`
+  downloads the newest Windows release into `play\` and writes `Syndicate Plus (recomp).cmd`, which starts it
+  with your game folder.  The releases have no separate installer.
 
 Either way the program checks that the game's programs are the release it was built from, and says so if they
 are not.
