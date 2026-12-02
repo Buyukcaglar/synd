@@ -9,6 +9,7 @@ typedef struct GameOptions {
     const char *game_dir;  /* folder with SYND.EXE, DATA, SYNDICAT, DATADISK */
     const char *user_dir;  /* writable folder (saves, setup, files the game writes) */
     const char *start;     /* NULL: the original launcher (SYND.EXE); else a DOS command line to run first */
+    const char *movie_dir; /* NULL or a folder with high-resolution movies of the cutscenes (movies.h) */
     int verbose;
     int fixed_clock;       /* the guest's date and time start at a fixed point (repeatable test runs) */
 } GameOptions;

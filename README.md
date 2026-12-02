@@ -90,6 +90,8 @@ written to, both go to `%LOCALAPPDATA%\Syndicate64` (Windows) or `~/Library/Appl
 |---|---|---|
 | Full screen (on the display the window is on) | Alt+Enter, or the window menu | Ctrl+Cmd+F, the green button, or View > Full Screen |
 | CRT scanlines (off at first, remembered) | Alt+S, or the window menu | Cmd+Shift+S, or View > CRT Scanlines |
+| Widescreen missions (on at first, remembered) | Alt+W, or the window menu | not yet |
+| HD cutscenes (with a `Movies` folder; remembered) | Alt+H, or the window menu | not yet |
 | About | the window menu (Alt+Space) | the app menu |
 | The game's Alt key | Alt | Option |
 | Right button | right click | right click or Ctrl+click |
@@ -99,6 +101,50 @@ you switch to another program).  The game pauses while a dialog is open or the w
 window, the menus and the About box follow the system's dark or light mode.  On a Mac laptop the function keys
 need Fn unless they are set to act as standard function keys.
 
+## Widescreen missions
+
+New in 1.1, Windows only for now.  A mission fills the window or the screen instead of a 4:3 picture: the city
+view gets more columns to the left and to the right (a 16:9 screen shows 704x400 instead of 640x400 game pixels,
+21:9 shows 928x400, at most 1152x400; a 16:10 screen is filled exactly by the original 640x400).  Menus,
+briefings and cutscenes stay 4:3.  Alt+W or "Widescreen missions" in the window menu switches it.
+
+The game's drawing code is not changed for it.  Every frame the game's own functions draw the view again with
+the camera moved to the side, and the added columns are taken from those pictures; the program's memory is put
+back afterwards, so the game itself runs exactly as without it (`src/game/wide.c`).  You can point and click
+anywhere in the wide view.  Known limits: what the game draws on top of the view at fixed screen positions stays
+inside the original 512-pixel part; at the edge of a map the columns beyond the game's scroll limit are shown
+but cannot be clicked.
+
+## HD cutscenes
+
+New in 1.1, Windows only for now.  With a folder `Movies` next to `Syndicate64.exe` the intro, the end-of-game
+animations and the menu transitions are shown from video files while the game plays them as always: its sound,
+its timing, its keys.  What the game draws over an animation (the intro's text in the game's language, menu
+text, the pointer) is drawn over the video.  Animations without a file play as before.
+
+**The ready-made pack**: [Syndicate Plus 64bit HD cutscenes on ModDB](https://www.moddb.com/games/syndicate/addons) has the 29 animations of both
+games, AI upscaled to 2880x2160.
+
+1. Download `Syndicate64-HD-Cutscenes-1.0.zip` there (about 310 MB).
+2. Unpack it next to `Syndicate64.exe`, so that there is a folder `Movies` with `INTRO.mp4`, `MTITLE.mp4` and
+   the others beside the program.  (Any other place works with `Syndicate64.exe --movie-dir <folder>`.)
+3. Start the program.  Alt+H or "HD cutscenes" in the window menu switches between the videos and the original
+   animations; the entry is only there when the folder was found.
+
+The pack needs version 1.1 or later of the program and still your own copy of the game: it replaces pictures
+only, the game plays its own sound and music.  The videos are decoded with Media Foundation, which is part of
+Windows.
+
+**Your own upscales** (Python 3, ffmpeg and the game files in `_references/dos`):
+
+1. `python tools/export_cutscenes.py --menus` writes the original animations to `out/cutscenes`
+   (`native-lossless`: pixel-exact H.264 RGB; `4x-yuv420`: for tools that cannot read that).
+   `docs/native-lossless-export.md` describes the format.
+2. Upscale them.  Keep every frame: the same number of frames, or each frame the same number of times.  For the
+   intro use `INTRO_frames` (the animation's frames; the game writes the text itself), not `INTRO`.
+3. `python tools/import_movies.py FOLDER_WITH_UPSCALES --out Movies` names them `NAME.mp4` and encodes them as
+   the player needs them: H.264, 4:3, at most 2160 lines.
+
 ## Tests
 
     python3 tests/run_tests.py           # about 20 s to 1.5 minutes; --quick leaves out the full-length intro
@@ -106,17 +152,18 @@ need Fn unless they are set to act as standard function keys.
 
 The tests play the games headless on an emulated clock (runs repeat exactly) and check pictures, files and
 sound: the launcher in several installations, the main menus of both games in every language, a mission, shooting,
-saving and loading, the intro music and length, the built-in files, and that two runs end on the same frame.
+saving and loading, the intro music and length, the built-in files, that two runs end on the same frame, the
+widescreen mission view and the recognition of the HD cutscenes' frames.
 They need the game files in `_references/dos`.
 
 ## Layout
 
 | Path | What it holds |
 |------|---------------|
-| `tools/` | `le.py` (LE/LX loader), `discover.py` (code discovery), `recomp.py` (x86 to C translator), `gen_all.py` (writes `gen/`), `pack_game.py` (the built-in game files), icon and notarization helpers |
+| `tools/` | `le.py` (LE/LX loader), `discover.py` (code discovery), `recomp.py` (x86 to C translator), `gen_all.py` (writes `gen/`), `pack_game.py` (the built-in game files), `find_wide.py` (finds the widescreen view's functions in every game program), `export_cutscenes.py` / `import_movies.py` (the HD cutscenes), icon and notarization helpers |
 | `src/rt/` | the portable runtime: CPU state, DOS/DPMI/BIOS, VGA, timer, keyboard, mouse, Sound Blaster and OPL2 |
-| `src/game/` | which recompiled DOS programs make up the game and how it starts |
-| `src/video/` | the CRT scanline filter |
+| `src/game/` | which recompiled DOS programs make up the game and how it starts; the widescreen mission view (`wide.c`) and the HD cutscenes (`movies.c`) |
+| `src/video/` | the CRT scanline filter, the picture scaler |
 | `src/platform/` | the front ends: `win32/`, `macos/`, `posix/` (shared POSIX services), `headless/` (tests) |
 | `res/` | icons, the Windows resources, the macOS `Info.plist` |
 | `tests/` | the automated tests |

@@ -37,6 +37,8 @@ add_library(syncore STATIC
   src/rt/sha1.c
   src/rt/vfs.c
   src/game/game.c
+  src/game/movies.c
+  src/game/wide.c
   ${GEN_SOURCES})
 target_include_directories(syncore PUBLIC src)
 option(RT_TRACE_CALLS "record guest function entries (debugging)" OFF)
@@ -60,7 +62,7 @@ else()
 endif()
 
 # ---- the portable presentation code the front ends share (no OS calls) -----------------------------------
-add_library(synvideo STATIC src/video/crt.c)
+add_library(synvideo STATIC src/video/crt.c src/video/scale.c)
 target_include_directories(synvideo PUBLIC src)
 if(MSVC)
   target_compile_options(synvideo PRIVATE /W3 /O2 /utf-8)
@@ -91,14 +93,19 @@ if(WIN32)
   # the game: Syndicate64.exe (both games in one program)
   add_executable(syndicate64 WIN32
     src/platform/win32/win32_main.c
+    src/platform/win32/win32_movie.c
     src/platform/win32/win32_sys.c
     res/syndicate64.rc)
-  target_link_libraries(syndicate64 PRIVATE syncore synvideo winmm dwmapi uxtheme shell32 ole32 advapi32 user32 gdi32)
+  target_link_libraries(syndicate64 PRIVATE syncore synvideo winmm dwmapi uxtheme shell32 ole32 advapi32 user32 gdi32
+    mfplat mfreadwrite mfuuid)
   target_compile_definitions(syndicate64 PRIVATE _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
   set_target_properties(syndicate64 PROPERTIES OUTPUT_NAME Syndicate64)
   if(MSVC)
     target_compile_options(syndicate64 PRIVATE /W3 /utf-8)
-    target_link_options(syndicate64 PRIVATE /MANIFEST:NO)
+    # Media Foundation (the high-resolution movies) is loaded at the first use: a Windows without it (the N
+    # editions) still starts the program
+    target_link_options(syndicate64 PRIVATE /MANIFEST:NO /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll)
+    target_link_libraries(syndicate64 PRIVATE delayimp)
   endif()
 
   # the private build: the pack as the resource GAMEPAK
@@ -116,7 +123,7 @@ if(WIN32)
   target_compile_definitions(synd_headless PRIVATE _CRT_SECURE_NO_WARNINGS)
 elseif(APPLE)
   enable_language(OBJC)
-  set(SYN_VERSION "1.0.0")
+  set(SYN_VERSION "1.1.0")
 
   # the app icon: the badge of res/syndicate-icon.png on a tile of the macOS icon shape, at every size an .icns
   # holds (sips + iconutil)

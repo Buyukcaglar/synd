@@ -323,6 +323,60 @@ def repeatable(ctx):
     check(same_pixels(a.last(), b.last()), 'the two runs differ: %s %s' % (name(a.last()), name(b.last())))
 
 
+@test()
+def widescreen(ctx):
+    """--wide 16:9: a mission is 704x400 with the normal picture inside it and more of the city on both sides;
+    the game itself runs as without it; the menus stay 4:3"""
+    a = ctx.run('normal', 29, start=SYN, inputs=TO_MISSION, user=os.path.join(ctx.dir, 'u1'))
+    # the pointer is given as a part of the picture, which is wider here: the same place on the agents' panel
+    to_mission = TO_MISSION[:-1] + ['26000:click@%d;18000' % (6550 * 640 // 704)]
+    b = ctx.run('wide', 29, start=SYN, inputs=to_mission, user=os.path.join(ctx.dir, 'u2'), extra=('--wide', '16:9'))
+    n, w = a.last(), b.last()
+    check((n.w, n.h) == (640, 480), 'the mission is not on screen: ' + name(n))
+    check((w.w, w.h) == (704, 400), 'the wide mission is %dx%d, not 704x400: %s' % (w.w, w.h, name(w)))
+    menu = b.at(12000)
+    check((menu.w, menu.h) == (320, 200), 'the menus are not 320x200 with --wide: ' + name(menu))
+    # the game's view starts one cell (32 pixels) into the wide view; the panel is where it was.  The pointer
+    # (top left, over the panel) is left out, and the view's first column: the black line that ends the panel
+    # is not repeated inside the wide view.
+    diff = sum(n.rgb(x, y + 40) != w.rgb(x + 32, y) for y in range(0, 400, 3) for x in range(129, 640, 3))
+    check(diff == 0, 'the view differs from the normal one in %d places: %s %s' % (diff, name(n), name(w)))
+    diff = sum(n.rgb(x, y + 40) != w.rgb(x, y) for y in range(200, 400, 3) for x in range(0, 128, 3))
+    check(diff == 0, 'the panel differs from the normal one in %d places: %s %s' % (diff, name(n), name(w)))
+    for side, x0 in (('left', 128), ('right', 672)):
+        colours = {w.rgb(x, y) for x in range(x0, x0 + 32) for y in range(0, 400, 2)}
+        check(len(colours) >= 4, 'the %s column of the wide view is empty: %s' % (side, name(w)))
+    # 21:9, and an order given in the added columns on the right: the agent walks there
+    c = ctx.run('wider', 36, start=SYN, user=os.path.join(ctx.dir, 'u3'), extra=('--wide', '21:9'),
+                inputs=TO_MISSION[:-1] + ['26000:click@4500;18000', '28000:move@64000;30000', '30000:move@12000;30000',
+                                          '32000:move@60000;50000', '33000:click@60000;50000'])
+    f0, f1 = c.at(32000), c.last()
+    check((f1.w, f1.h) == (928, 400), 'the 21:9 mission is %dx%d, not 928x400: %s' % (f1.w, f1.h, name(f1)))
+    there = (0.88, 0.68, 0.95, 0.82)
+    check(f0.region_signature(*there) != f1.region_signature(*there),
+          'no agent came to the place clicked in the added columns: %s %s' % (name(f0), name(f1)))
+    # with the pointer far left and far right the wide picture did not move (trees in the middle)
+    trees = (0.38, 0.72, 0.52, 0.95)
+    check(c.at(29000).region_signature(*trees) == c.at(31000).region_signature(*trees),
+          'the wide view moved with the pointer: %s %s' % (name(c.at(29000)), name(c.at(31000))))
+
+
+@test()
+def hd_cutscenes(ctx):
+    """--movie-dir: the core names the movie frame for the pictures of the intro and of a menu transition"""
+    movies = os.path.join(ctx.dir, 'Movies')
+    os.makedirs(movies)
+    for n in ('INTRO', 'MTITLE', 'MOPTION'):
+        open(os.path.join(movies, n + '.mp4'), 'wb').close()     # the core only needs the names
+    r = ctx.run('intro', 12, start=r'SYNDICAT\INTRO.EXE', every=5000, extra=('--movie-dir', movies))
+    shown = [int(l.split()[2].split('/')[0]) for l in r.log.splitlines() if l.startswith('movie: INTRO ')]
+    check(len(shown) > 50, 'only %d intro frames were recognised' % len(shown))
+    check(shown == sorted(shown), 'the intro frames are not in order')
+    r = ctx.run('menu', 12, start=SYN, inputs=SKIP_INTRO, every=5000, extra=('--movie-dir', movies))
+    check('movie: MTITLE 14/15' in r.log, 'the title animation was not recognised to its last frame')
+    check('movie: none' in r.log, 'the movie was not left when the menu took over')
+
+
 @test(slow=True)
 def intro_length(ctx):
     """the Syndicate intro runs its full length, as on a real PC (about 2 minutes 6 seconds)"""

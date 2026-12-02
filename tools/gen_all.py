@@ -7,14 +7,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REF = os.path.join(ROOT, "_references", "dos")
 MODULES = [
     ("SYND.EXE", "synd"),
-    ("SYNDICAT/MAIN.EXE", "syn_main"),
+    ("SYNDICAT/MAIN.EXE", "syn_main", "--hook", "40d2c0=1,40df10=2,40dcb0=3"),
     ("SYNDICAT/INTRO.EXE", "intro"),
-    ("DATADISK/MAIN.EXE", "ar_main"),
+    ("DATADISK/MAIN.EXE", "ar_main", "--hook", "40d320=1,40de90=2,40dc30=3"),
+    # --hook: the mission's screen update (1), view drawing (2) and agent numbers (3), for the widescreen view
+    # (src/game/wide.c);
+    # tools/find_wide.py finds them
     # the Spanish and German programs (SINTRO and GINTRO are the same files in both games)
-    ("SYNDICAT/SMAIN.EXE", "syn_smain"),
-    ("SYNDICAT/GMAIN.EXE", "syn_gmain"),
-    ("DATADISK/SMAIN.EXE", "ar_smain"),
-    ("DATADISK/GMAIN.EXE", "ar_gmain"),
+    ("SYNDICAT/SMAIN.EXE", "syn_smain", "--hook", "40d2b0=1,40df00=2,40dca0=3"),
+    ("SYNDICAT/GMAIN.EXE", "syn_gmain", "--hook", "40d2b0=1,40df00=2,40dca0=3"),
+    ("DATADISK/SMAIN.EXE", "ar_smain", "--hook", "40d330=1,40dea0=2,40dc40=3"),
+    ("DATADISK/GMAIN.EXE", "ar_gmain", "--hook", "40d330=1,40dea0=2,40dc40=3"),
     ("SYNDICAT/SINTRO.EXE", "sintro"),
     ("SYNDICAT/GINTRO.EXE", "gintro"),
     # AIL/32 sound drivers (the same files in both games), loaded and relocated by the game at run time

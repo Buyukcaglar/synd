@@ -4,7 +4,7 @@
  *
  *   synd_headless --game-dir DIR [--user-dir DIR] [--start "SYNDICAT\MAIN.EXE /args"] [--seconds N]
  *                 [--dump DIR] [--dump-every MS] [--input "ms:key[:up],..."] [--verbose N] [--log FILE]
- *                 [--wav FILE] [--virtual-time STEP_US]
+ *                 [--wav FILE] [--virtual-time STEP_US] [--movie-dir DIR] [--wide AW:AH]
  *
  * --virtual-time runs on a virtual clock (each clock reading advances it by STEP_US microseconds, a sleep by
  * its length): runs repeat exactly and go as fast as the machine allows; times in --seconds/--input are then
@@ -76,6 +76,29 @@ void host_audio_push(const int16_t *frames, size_t count)
     if (g_wav == NULL) return;
     fwrite(frames, 4, count, g_wav);
     g_wav_frames += (uint32_t)count;
+}
+
+/* --movie-dir DIR: the movie frame the core chose for each picture (no player here): counted, and written
+ * to the log with --verbose 2 */
+static int g_movie_pics, g_movie_kept, g_movie_last = -1;
+static char g_movie_name[16];
+
+void host_movie(const HostMovie *m)
+{
+    if (m != NULL && m->frame < 0) return; /* only told that the animation was opened */
+    if (m == NULL) {
+        if (g_movie_last != -1 && g_logfile != NULL) fprintf(g_logfile, "movie: none\n");
+        g_movie_last = -1;
+        return;
+    }
+    if (m->frame != g_movie_last || strcmp(m->name, g_movie_name) != 0) {
+        g_movie_pics++;
+        if (m->keep_count > 0) g_movie_kept++;
+        if (g_logfile != NULL)
+            fprintf(g_logfile, "movie: %s %d/%d fade %d keep %d\n", m->name, m->frame, m->frames, m->fade, m->keep_count);
+    }
+    g_movie_last = m->frame;
+    snprintf(g_movie_name, sizeof g_movie_name, "%s", m->name);
 }
 
 static void write_bmp(const char *path, const uint8_t *pix, int w, int h, const uint32_t *pal)
@@ -287,6 +310,13 @@ int main(int argc, char **argv)
             i++;
         }
         else if (!strcmp(a, "--user-dir")) opt.user_dir = v, i++;
+        else if (!strcmp(a, "--movie-dir")) opt.movie_dir = v, i++;
+        else if (!strcmp(a, "--wide")) { /* the widescreen mission view, for a screen of that shape */
+            int aw = 0, ah = 0;
+            if (v != NULL) sscanf(v, "%d:%d", &aw, &ah);
+            rt_set_wide(aw, ah);
+            i++;
+        }
         else if (!strcmp(a, "--start")) opt.start = v, i++;
         else if (!strcmp(a, "--seconds")) seconds = atof(v), i++;
         else if (!strcmp(a, "--dump")) g_dump_dir = v, host_mkdir(v), i++;
@@ -315,5 +345,6 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "exit %d after %u ms, %d frames dumped\n", rc,
             (unsigned)((host_time_us() - g_start_us) / 1000u), g_dump_n);
+    if (opt.movie_dir != NULL) fprintf(stderr, "movie frames %d, with kept pixels %d\n", g_movie_pics, g_movie_kept);
     return rc;
 }

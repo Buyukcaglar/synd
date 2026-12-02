@@ -84,6 +84,9 @@ static unsigned g_ring_pos;
 static uint32_t g_shadow_esp[4096], g_shadow_fn[4096];
 static int g_shadow_n;
 static int g_shadow_reported;
+static int g_prof_state; /* the development profile, below: 0 not read, 1 waiting, 2 counting, 3 done */
+static uint32_t g_prof_calls[8192];
+static unsigned prof_slot(uint32_t fn);
 void rt_trace_enter(uint32_t addr)
 {
     if (g_shadow_n < 4096) {
@@ -93,6 +96,7 @@ void rt_trace_enter(uint32_t addr)
     g_ring[g_ring_pos & 63] = addr;
     g_ring_esp[g_ring_pos & 63] = R.esp;
     g_ring_pos++;
+    if (g_prof_state == 2) g_prof_calls[prof_slot(addr)]++;
     if (rt_verbose >= 3) rt_log("> %06x esp=%08x eax=%08x edx=%08x ebx=%08x ecx=%08x", addr, R.esp, R.eax, R.edx, R.ebx, R.ecx);
 }
 void rt_trace_leave(uint32_t addr)
@@ -116,6 +120,65 @@ static void dump_ring(void)
     for (i = 0; i < 64; i++) {
         unsigned k = (g_ring_pos + i) & 63;
         if (g_ring[k]) rt_log("  call %06x esp=%08x", g_ring[k], g_ring_esp[k]);
+    }
+}
+
+/* development profile (trace builds only), set with the environment:
+ *   SYN_PROF=from_ms,to_ms,file   counts, between two times since the first poll, how often every function was
+ *                                 entered and how many bytes of video memory it wrote; written to `file`
+ *   SYN_MEMDUMP=ms,file           writes the guest memory to `file` at that time */
+#define PROF_SLOTS 8192u
+static uint32_t g_prof_fn[PROF_SLOTS], g_prof_vga[PROF_SLOTS];
+static uint64_t g_prof_from, g_prof_to, g_prof_t0, g_dump_at;
+static char g_prof_file[512], g_dump_file[512];
+static unsigned prof_slot(uint32_t fn)
+{
+    unsigned k = (fn * 2654435761u) >> 19;
+    while (g_prof_fn[k % PROF_SLOTS] != 0u && g_prof_fn[k % PROF_SLOTS] != fn) k++;
+    g_prof_fn[k % PROF_SLOTS] = fn;
+    return k % PROF_SLOTS;
+}
+void rt_trace_vga_write(void)
+{
+    if (g_prof_state == 2 && g_shadow_n > 0) g_prof_vga[prof_slot(g_shadow_fn[g_shadow_n - 1])]++;
+}
+static void prof_poll(uint64_t now)
+{
+    if (g_prof_state == 0) {
+        const char *e = getenv("SYN_PROF"), *d = getenv("SYN_MEMDUMP");
+        unsigned a = 0, b = 0;
+        g_prof_state = 3;
+        g_prof_t0 = now;
+        if (e != NULL && sscanf(e, "%u,%u,%511s", &a, &b, g_prof_file) == 3) {
+            g_prof_from = now + (uint64_t)a * 1000u;
+            g_prof_to = now + (uint64_t)b * 1000u;
+            g_prof_state = 1;
+        }
+        if (d != NULL && sscanf(d, "%u,%511s", &a, g_dump_file) == 2) g_dump_at = now + (uint64_t)a * 1000u;
+    }
+    if (g_dump_at != 0u && now >= g_dump_at && M != NULL) {
+        FILE *f = fopen(g_dump_file, "wb");
+        g_dump_at = 0u;
+        if (f != NULL) {
+            fwrite(M, 1, RT_MEM_SIZE, f);
+            fclose(f);
+        }
+        rt_log("memory dump at %u ms: eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x esp=%08x",
+               (unsigned)((now - g_prof_t0) / 1000u), R.eax, R.ebx, R.ecx, R.edx, R.esi, R.edi, R.ebp, R.esp);
+        {
+            int i;
+            for (i = 0; i < g_shadow_n; i++) rt_log("  in %06x", g_shadow_fn[i]);
+        }
+    }
+    if (g_prof_state == 1 && now >= g_prof_from) g_prof_state = 2;
+    if (g_prof_state == 2 && now >= g_prof_to) {
+        FILE *f = fopen(g_prof_file, "w");
+        unsigned i;
+        g_prof_state = 3;
+        if (f == NULL) return;
+        for (i = 0; i < PROF_SLOTS; i++)
+            if (g_prof_fn[i]) fprintf(f, "%06x %u %u\n", g_prof_fn[i], g_prof_calls[i], g_prof_vga[i]);
+        fclose(f);
     }
 }
 #else
@@ -264,8 +327,20 @@ struct RtProcess {
     Desc *ldt_saved;
     void *dos_state;
     struct RtProcess *parent;
+    uint32_t image_top; /* the end of the program's image */
 };
 static RtProcess *g_proc;
+uint32_t g_heap_top_hint;
+
+const RtModuleDef *rt_current_module(void)
+{
+    return g_proc != NULL ? g_proc->def : NULL;
+}
+
+uint32_t rt_image_top(void)
+{
+    return g_proc != NULL ? g_proc->image_top : 0u;
+}
 
 static int cmp_func(const void *k, const void *e)
 {
@@ -600,7 +675,12 @@ void pic_eoi(int master)
 static void present(void)
 {
     int w = 0, h = 0;
-    if (vga_render(g_frame, &w, &h, g_pal)) host_present(g_frame, w, h, g_pal);
+    if (vga_render(g_frame, &w, &h, g_pal)) {
+        const uint8_t *pix;
+        host_movie(game_movie(g_frame, w, h, g_pal));
+        pix = game_frame(g_frame, &w, &h);
+        host_present(pix, w, h, g_pal);
+    }
 }
 
 void rt_poll(void)
@@ -610,6 +690,9 @@ void rt_poll(void)
     rt_poll_budget = 4000;
     if (rt_in_irq) return;
     now = host_time_us();
+#ifdef RT_TRACE_CALLS
+    prof_poll(now);
+#endif
     while (g_paused && !host_should_quit()) {
         host_sleep_us(10000);
         now = host_time_us();
@@ -829,7 +912,6 @@ static int load_le(const uint8_t *raw, size_t n, uint32_t *top)
     return 0;
 }
 
-uint32_t g_heap_top_hint;
 
 int rt_run_module(const RtModuleDef *def, const char *dos_path, const char *args)
 {
@@ -867,6 +949,7 @@ int rt_run_module(const RtModuleDef *def, const char *dos_path, const char *args
     free(raw);
     if (rc != 0) rt_fatal("%s: unsupported LE image (%d)", host, rc);
     g_heap_top_hint = top;
+    proc.image_top = top;
     g_proc = &proc;
 
     memset(&R, 0, sizeof R);

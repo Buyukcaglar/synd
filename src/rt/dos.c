@@ -359,6 +359,7 @@ static void op_open(int create, int mode)
         fail(2);
         return;
     }
+    if (!create) game_file_opened(host);
     h = alloc_handle(f);
     if (h < 0) {
         vfs_close(f);

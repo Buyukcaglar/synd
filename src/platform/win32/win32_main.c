@@ -35,15 +35,20 @@
 #include <wchar.h>
 
 #include "../../game/game.h"
+#include "../../game/movies.h"
 #include "../../rt/host.h"
+#include "../../video/scale.h"
+#include "win32_movie.h"
 #include "../../video/crt.h"
 
 #define APP_CAPTIONW L"Syndicate Plus 64bit"
-#define APP_VERSIONW L"1.0.0"
+#define APP_VERSIONW L"1.1.0"
 #define ABOUT_URL L"https://github.com/Buyukcaglar/synd"
 #define SC_APP_ABOUT 0x1080u
 #define SC_APP_FULLSCREEN 0x1090u
 #define SC_APP_CRT 0x10A0u
+#define SC_APP_HD 0x10B0u
+#define SC_APP_WIDE 0x10C0u
 #define WM_APP_GAME_DONE (WM_APP + 1)
 #define WM_APP_FATAL (WM_APP + 2)
 
@@ -62,7 +67,7 @@ static int g_in_menu, g_clipped;
 static wchar_t g_ini[MAX_PATH * 2]; /* Syndicate64.ini: next to the program, else in %LOCALAPPDATA%/Syndicate64 */
 
 /* ==== the picture ======================================================================================= */
-#define FRAME_MAX_W 640
+#define FRAME_MAX_W HOST_WIDE_MAX_W /* the widescreen mission view; everything else is at most 640 */
 #define FRAME_MAX_H 480
 static SRWLOCK g_frame_lock = SRWLOCK_INIT;
 static uint32_t g_frame[FRAME_MAX_W * FRAME_MAX_H];
@@ -80,26 +85,211 @@ void host_present(const uint8_t *pixels, int w, int h, const uint32_t *palette)
     if (g_hwnd != NULL) InvalidateRect(g_hwnd, NULL, FALSE);
 }
 
-/* the largest 4:3 rectangle in the client area, centred */
+/* the largest rectangle of the picture's shape in the client area, centred: 4:3, or w:400 for the widescreen
+ * mission view (host.h) */
 static RECT picture_rect(HWND h)
 {
     RECT c, r;
-    int cw, ch, w, hh;
+    int cw, ch, w, hh, aw = 4, ah = 3, fw = g_fw, fh = g_fh;
     GetClientRect(h, &c);
     cw = c.right - c.left;
     ch = c.bottom - c.top;
-    if (cw * 3 >= ch * 4) {
+    if (fh == 400 && fw >= 640) {
+        aw = fw;
+        ah = fh;
+    }
+    if ((long long)cw * ah >= (long long)ch * aw) {
         hh = ch;
-        w = ch * 4 / 3;
+        w = (int)((long long)ch * aw / ah);
     } else {
         w = cw;
-        hh = cw * 3 / 4;
+        hh = (int)((long long)cw * ah / aw);
     }
     r.left = (cw - w) / 2;
     r.top = (ch - hh) / 2;
     r.right = r.left + w;
     r.bottom = r.top + hh;
     return r;
+}
+
+/* ---- work spread over the cores: fn(y0, y1) for row ranges that cover 0..rows ---- */
+typedef void (*RowFn)(int y0, int y1);
+#define PAR_CHUNK_ROWS 48
+static RowFn g_par_fn;
+static volatile LONG g_par_next;
+static int g_par_rows;
+static PTP_WORK g_par_work;
+
+static void CALLBACK par_work(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK work)
+{
+    LONG i;
+    int chunks = (g_par_rows + PAR_CHUNK_ROWS - 1) / PAR_CHUNK_ROWS;
+    (void)inst;
+    (void)ctx;
+    (void)work;
+    while ((i = InterlockedIncrement(&g_par_next) - 1) < chunks) {
+        int y0 = i * PAR_CHUNK_ROWS, y1 = y0 + PAR_CHUNK_ROWS < g_par_rows ? y0 + PAR_CHUNK_ROWS : g_par_rows;
+        g_par_fn(y0, y1);
+    }
+}
+
+static void parallel_rows(RowFn fn, int rows)
+{
+    SYSTEM_INFO si;
+    int n, i;
+    GetSystemInfo(&si);
+    n = (int)si.dwNumberOfProcessors;
+    if (n > 12) n = 12;
+    if (g_par_work == NULL) g_par_work = CreateThreadpoolWork(par_work, NULL, NULL);
+    g_par_fn = fn;
+    g_par_rows = rows;
+    g_par_next = 0;
+    if (g_par_work != NULL)
+        for (i = 1; i < n; i++) SubmitThreadpoolWork(g_par_work);
+    par_work(NULL, NULL, NULL); /* this thread helps too */
+    if (g_par_work != NULL) WaitForThreadpoolWorkCallbacks(g_par_work, FALSE);
+}
+
+/* ---- high-resolution movies of the cutscenes (src/game/movies.c, win32_movie.c) ----
+ * The core says which frame of which movie stands for the picture it presents next; the decoder thread
+ * delivers it; paint() shows it scaled to the picture's place, with the game's own pixels (the intro's text,
+ * a pointer) on top where the core marked them. */
+#define MV_W 320
+#define MV_H 200
+static int g_wide_on = 1;                /* the widescreen mission view ([video] widescreen) */
+static int g_hd_on = 1;                  /* the player's setting ([video] hdmovies in the settings file) */
+static char g_movie_dir_u8[1024];
+static int g_mv_on, g_mv_fade, g_mv_keep_n; /* under g_frame_lock, as the keep mask */
+static char g_mv_path[1100];
+static uint8_t g_mv_keep[MV_W * MV_H];
+/* the UI thread's own */
+static Scaler *g_sc;
+static uint32_t *g_sc_buf, *g_mv_out;
+static size_t g_sc_cap, g_mv_out_cap;
+static unsigned g_sc_serial;
+static int g_sc_w, g_sc_h, g_sc_fade, g_sc_valid, g_sc_pass;
+static char g_sc_path[1100];
+static uint32_t g_mv_game[MV_W * MV_H];
+static uint8_t g_mv_mask[MV_W * MV_H];
+
+void host_movie(const HostMovie *m)
+{
+    int show = m != NULL && m->frame >= 0;
+    AcquireSRWLockExclusive(&g_frame_lock);
+    g_mv_on = show;
+    if (show) {
+        snprintf(g_mv_path, sizeof g_mv_path, "%s", m->path);
+        g_mv_fade = m->fade;
+        g_mv_keep_n = m->keep != NULL ? m->keep_count : 0;
+        if (g_mv_keep_n > 0) memcpy(g_mv_keep, m->keep, sizeof g_mv_keep);
+    }
+    ReleaseSRWLockExclusive(&g_frame_lock);
+    /* frame -1: the game opened the animation and will play it soon; its first frame is decoded ahead */
+    wmovie_want(m != NULL ? m->path : NULL, show ? m->frame : 0, m != NULL ? m->frames : 0);
+}
+
+static void movie_notify(void)
+{
+    if (g_hwnd != NULL) InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+static void movie_scale_rows(int y0, int y1)
+{
+    scale_run(g_sc, g_sc_pass, y0, y1, g_sc_buf, g_sc_w);
+}
+
+/* draws the movie frame into `r`; 0 when there is none to show (the game's picture is drawn then) */
+static int movie_paint(HDC dc, RECT r)
+{
+    int dw = r.right - r.left, dh = r.bottom - r.top, fade, keep_n, x, y;
+    char path[1100];
+    const uint32_t *pix;
+    int w, h;
+    unsigned serial;
+    size_t need = (size_t)dw * (size_t)dh;
+    const uint32_t *show;
+    BITMAPINFO bi;
+    if (!g_hd_on || dw < 16 || dh < 16) return 0;
+    AcquireSRWLockShared(&g_frame_lock);
+    if (!g_mv_on || g_fw != MV_W || g_fh != MV_H) {
+        ReleaseSRWLockShared(&g_frame_lock);
+        return 0;
+    }
+    memcpy(path, g_mv_path, sizeof path);
+    fade = g_mv_fade;
+    keep_n = g_mv_keep_n;
+    if (keep_n > 0) {
+        memcpy(g_mv_mask, g_mv_keep, sizeof g_mv_mask);
+        memcpy(g_mv_game, g_frame, sizeof g_mv_game);
+    }
+    ReleaseSRWLockShared(&g_frame_lock);
+
+    if (!wmovie_lock(path, &pix, &w, &h, &serial)) return 0;
+    if (!g_sc_valid || serial != g_sc_serial || dw != g_sc_w || dh != g_sc_h || fade != g_sc_fade ||
+        strcmp(path, g_sc_path) != 0) {
+        int ok = 1, pass;
+        if (g_sc == NULL) g_sc = scale_create();
+        if (need > g_sc_cap) {
+            uint32_t *b = (uint32_t *)realloc(g_sc_buf, need * sizeof *b);
+            if (b == NULL) {
+                ok = 0;
+            } else {
+                g_sc_buf = b;
+                g_sc_cap = need;
+            }
+        }
+        g_sc_valid = 0;
+        if (ok && g_sc != NULL && scale_prepare(g_sc, pix, w, h, w, dw, dh, fade)) {
+            g_sc_w = dw;
+            g_sc_h = dh;
+            for (pass = 0; pass < scale_passes(g_sc); pass++) {
+                g_sc_pass = pass;
+                parallel_rows(movie_scale_rows, scale_pass_rows(g_sc, pass));
+            }
+            g_sc_serial = serial;
+            g_sc_fade = fade;
+            memcpy(g_sc_path, path, sizeof g_sc_path);
+            g_sc_valid = 1;
+        }
+    }
+    wmovie_unlock();
+    if (!g_sc_valid) return 0;
+
+    show = g_sc_buf;
+    if (keep_n > 0) {
+        /* the game's own pixels on top, each as the block it is at this size */
+        if (need > g_mv_out_cap) {
+            uint32_t *b = (uint32_t *)realloc(g_mv_out, need * sizeof *b);
+            if (b != NULL) {
+                g_mv_out = b;
+                g_mv_out_cap = need;
+            }
+        }
+        if (need <= g_mv_out_cap) {
+            memcpy(g_mv_out, g_sc_buf, need * sizeof *g_mv_out);
+            for (y = 0; y < dh; y++) {
+                int sy = y * MV_H / dh;
+                const uint8_t *mrow = g_mv_mask + sy * MV_W;
+                const uint32_t *grow = g_mv_game + sy * MV_W;
+                uint32_t *out = g_mv_out + (size_t)y * (size_t)dw;
+                if (memchr(mrow, 1, MV_W) == NULL) continue;
+                for (x = 0; x < dw; x++) {
+                    int sx = x * MV_W / dw;
+                    if (mrow[sx]) out[x] = grow[sx];
+                }
+            }
+            show = g_mv_out;
+        }
+    }
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = dw;
+    bi.bmiHeader.biHeight = -dh;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    SetDIBitsToDevice(dc, r.left, r.top, (DWORD)dw, (DWORD)dh, 0, 0, 0, (UINT)dh, show, &bi, DIB_RGB_COLORS);
+    return 1;
 }
 
 /* ---- the CRT scanline filter (src/video/crt.c), off unless chosen in the system menu ---- */
@@ -191,6 +381,10 @@ static void paint(HWND h)
     bar.left = r.right;
     bar.right = c.right;
     FillRect(dc, &bar, black);
+    if (movie_paint(dc, r)) {
+        EndPaint(h, &ps);
+        return;
+    }
     AcquireSRWLockShared(&g_frame_lock);
     if (g_fw > 0 && g_crt_on && crt_paint(dc, r)) {
         /* drawn (crt_paint released the lock) */
@@ -796,6 +990,34 @@ static void mouse_buttons(HWND h, WPARAM w)
     rt_mouse_buttons(b);
 }
 
+static void toggle_hd(HWND h)
+{
+    g_hd_on = !g_hd_on;
+    movies_set_enabled(g_hd_on);
+    CheckMenuItem(GetSystemMenu(h, FALSE), SC_APP_HD, g_hd_on ? MF_CHECKED : MF_UNCHECKED);
+    if (g_ini[0]) WritePrivateProfileStringW(L"video", L"hdmovies", g_hd_on ? L"1" : L"0", g_ini);
+    InvalidateRect(h, NULL, FALSE);
+}
+
+/* the widescreen mission view fills the window (or the screen): the core is told its shape */
+static void apply_wide(HWND h)
+{
+    RECT c;
+    if (h == NULL || !g_wide_on || !GetClientRect(h, &c) || c.right <= 0 || c.bottom <= 0)
+        rt_set_wide(0, 0);
+    else
+        rt_set_wide(c.right, c.bottom);
+}
+
+static void toggle_wide(HWND h)
+{
+    g_wide_on = !g_wide_on;
+    apply_wide(h);
+    CheckMenuItem(GetSystemMenu(h, FALSE), SC_APP_WIDE, g_wide_on ? MF_CHECKED : MF_UNCHECKED);
+    if (g_ini[0]) WritePrivateProfileStringW(L"video", L"widescreen", g_wide_on ? L"1" : L"0", g_ini);
+    InvalidateRect(h, NULL, FALSE);
+}
+
 static void toggle_crt(HWND h)
 {
     g_crt_on = !g_crt_on;
@@ -815,6 +1037,10 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM w, LPARAM l)
         AppendMenuW(sm, MF_SEPARATOR, 0, NULL);
         AppendMenuW(sm, MF_STRING, SC_APP_FULLSCREEN, L"&Full screen\tAlt+Enter");
         AppendMenuW(sm, MF_STRING | (g_crt_on ? MF_CHECKED : MF_UNCHECKED), SC_APP_CRT, L"&CRT scanlines\tAlt+S");
+        if (g_movie_dir_u8[0]) /* only with a Movies folder */
+            AppendMenuW(sm, MF_STRING | (g_hd_on ? MF_CHECKED : MF_UNCHECKED), SC_APP_HD, L"&HD cutscenes\tAlt+H");
+        AppendMenuW(sm, MF_STRING | (g_wide_on ? MF_CHECKED : MF_UNCHECKED), SC_APP_WIDE,
+                    L"&Widescreen missions\tAlt+W");
         AppendMenuW(sm, MF_STRING, SC_APP_ABOUT, L"&About " APP_CAPTIONW L"\x2026");
         return 0;
     }
@@ -828,6 +1054,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM w, LPARAM l)
         return 0;
     case WM_SIZE:
         g_minimized = w == SIZE_MINIMIZED;
+        if (!g_minimized) apply_wide(h);
         update_pause();
         InvalidateRect(h, NULL, FALSE);
         return 0;
@@ -863,6 +1090,12 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM w, LPARAM l)
         case SC_APP_CRT:
             toggle_crt(h);
             return 0;
+        case SC_APP_HD:
+            toggle_hd(h);
+            return 0;
+        case SC_APP_WIDE:
+            toggle_wide(h);
+            return 0;
         case SC_KEYMENU:
             if (l != ' ') return 0; /* F10 and Alt alone go to the game; Alt+Space opens the system menu */
             break;
@@ -880,14 +1113,19 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM w, LPARAM l)
             }
             return 0;
         }
-        if (w == VK_RETURN || w == 'S') {
-            /* Alt+Enter: full screen; Alt+S: the CRT scanline filter.  Neither the key nor the Alt reaches the
-             * game (a key press would skip the intro). */
+        if (w == VK_RETURN || w == 'S' || w == 'W' || (w == 'H' && g_movie_dir_u8[0])) {
+            /* Alt+Enter: full screen; Alt+S: the CRT scanline filter; Alt+W: the widescreen mission view;
+             * Alt+H: the HD cutscenes.  Neither the key nor the Alt reaches the game (a key press would skip
+             * the intro). */
             g_alt_used = 1;
             g_swallow[w & 0xFF] = 1;
             if (!(l & (1 << 30))) {
                 if (w == VK_RETURN)
                     set_fullscreen(!g_full);
+                else if (w == 'H')
+                    toggle_hd(h);
+                else if (w == 'W')
+                    toggle_wide(h);
                 else
                     toggle_crt(h);
             }
@@ -1151,7 +1389,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
     int argc = 0, i, full = 0;
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    wchar_t game_dir[MAX_PATH * 2] = L"", user_dir[MAX_PATH * 2] = L"";
+    wchar_t game_dir[MAX_PATH * 2] = L"", user_dir[MAX_PATH * 2] = L"", movie_dir[MAX_PATH * 2] = L"";
     static char start_u8[512];
     WNDCLASSEXW wc;
     RECT wr;
@@ -1172,6 +1410,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
             i++;
         } else if (!wcscmp(a, L"--user-dir")) {
             _snwprintf(user_dir, sizeof user_dir / sizeof user_dir[0], L"%s", v);
+            i++;
+        } else if (!wcscmp(a, L"--movie-dir")) {
+            _snwprintf(movie_dir, sizeof movie_dir / sizeof movie_dir[0], L"%s", v);
             i++;
         } else if (!wcscmp(a, L"--start")) {
             to_utf8(v, start_u8, (int)sizeof start_u8);
@@ -1206,6 +1447,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     to_utf8(user_dir, g_user_dir_u8, (int)sizeof g_user_dir_u8);
     g_opt.game_dir = g_game_dir_u8;
     g_opt.user_dir = g_user_dir_u8;
+    /* the high-resolution movies: the folder Movies next to the program, unless --movie-dir names another */
+    if (movie_dir[0] == 0) {
+        wchar_t dir[MAX_PATH * 2];
+        exe_dir(dir, sizeof dir / sizeof dir[0]);
+        _snwprintf(movie_dir, sizeof movie_dir / sizeof movie_dir[0], L"%s/Movies", dir);
+        movie_dir[sizeof movie_dir / sizeof movie_dir[0] - 1] = 0;
+    }
+    if ((GetFileAttributesW(movie_dir) & (FILE_ATTRIBUTE_DIRECTORY | 0x80000000u)) == FILE_ATTRIBUTE_DIRECTORY) {
+        to_utf8(movie_dir, g_movie_dir_u8, (int)sizeof g_movie_dir_u8);
+        g_opt.movie_dir = g_movie_dir_u8;
+        g_hd_on = GetPrivateProfileIntW(L"video", L"hdmovies", 1, g_ini) != 0;
+        movies_set_enabled(g_hd_on);
+        wmovie_set_notify(movie_notify);
+    }
+    g_wide_on = GetPrivateProfileIntW(L"video", L"widescreen", 1, g_ini) != 0;
     if (g_opt.verbose == 0) g_opt.verbose = g_logfile != NULL ? 1 : 0;
 
     memset(&wc, 0, sizeof wc);
@@ -1240,6 +1496,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     if (g_hwnd == NULL) return 1;
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
+    apply_wide(g_hwnd);
     if (full) set_fullscreen(1);
 
     audio_start();
@@ -1253,6 +1510,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     rt_set_paused(0);
     if (g_game_thread != NULL) WaitForSingleObject(g_game_thread, 2000);
     audio_stop();
+    wmovie_shutdown();
     if (g_logfile != NULL) fclose(g_logfile);
     LocalFree(argv);
     CoUninitialize();

@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "movies.h"
+#include "wide.h"
 #include "../rt/rt.h"
 #include "../rt/vfs.h"
 
@@ -54,6 +56,21 @@ const RtModuleDef *game_find_module(const char *dos_path)
     return NULL;
 }
 
+void game_file_opened(const char *host_path)
+{
+    movies_file_opened(host_path);
+}
+
+const uint8_t *game_frame(const uint8_t *pixels, int *w, int *h)
+{
+    return wide_frame(pixels, w, h);
+}
+
+const HostMovie *game_movie(const uint8_t *pixels, int w, int h, const uint32_t *palette)
+{
+    return movies_track(pixels, w, h, palette);
+}
+
 const char *game_check_dir(const char *dir)
 {
     static char msg[512];
@@ -89,6 +106,8 @@ int game_main(const GameOptions *opt)
     }
     snprintf(rt_user_dir, sizeof rt_user_dir, "%s", opt->user_dir);
     host_mkdir(rt_user_dir);
+    movies_init(opt->movie_dir);
+    wide_init();
     dos_init();
     vga_init();
     pit_init();

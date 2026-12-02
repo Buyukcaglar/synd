@@ -44,7 +44,7 @@
 #endif
 
 #ifndef SYN_VERSION
-#define SYN_VERSION "1.0.0"
+#define SYN_VERSION "1.1.0"
 #endif
 #define APP_CAPTION @"Syndicate Plus 64bit"
 #define APP_NAME @"Syndicate64"
@@ -182,6 +182,13 @@ static atomic_int g_present_pending;
 - (void)idleHide;
 @end
 static SynView *g_view;
+
+/* high-resolution movies of the cutscenes (src/game/movies.c): no player on the Mac yet, the game's own
+ * picture is shown */
+void host_movie(const HostMovie *m)
+{
+    (void)m;
+}
 
 void host_present(const uint8_t *pixels, int w, int h, const uint32_t *palette)
 {

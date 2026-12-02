@@ -21,9 +21,28 @@ uint64_t host_time_us(void);
 void host_sleep_us(uint32_t us);
 
 /* a finished frame: `w` x `h` palette indices (row stride `w`) and 256 RGB colours (0x00RRGGBB). Every VGA
- * mode the games use fills a 4:3 screen (320x200 has tall pixels). Called on the game thread; the platform
- * copies what it needs before returning. */
+ * mode the games use fills a 4:3 screen (320x200 has tall pixels).  The one exception: a picture 400 lines
+ * high and 640 to HOST_WIDE_MAX_W wide is the widescreen mission view (after rt_set_wide()); its pixels are
+ * square, so it is w:400.  Called on the game thread; the platform copies what it needs before returning. */
+#define HOST_WIDE_MAX_W 1152
 void host_present(const uint8_t *pixels, int w, int h, const uint32_t *palette);
+
+/* a high-resolution movie frame to show in place of the picture presented next (src/game/movies.c), or NULL
+ * for the picture itself.  A front end without a movie player ignores it. */
+typedef struct HostMovie {
+    const char *path;    /* the movie file (UTF-8) */
+    const char *name;    /* the animation's name ("INTRO") */
+    int frame, frames;   /* show source frame `frame` of `frames` (-1: none yet: the game opened the animation
+                          * and will play it soon, so the file may be opened ahead and the picture stays the
+                          * game's); the movie holds these frames in order, each
+                          * once or each the same number of times, so it is the picture at (frame + 0.5) /
+                          * frames of the movie's length */
+    int fade;            /* 256: as it is; less: darkened by fade/256 (the game fades with the palette) */
+    const uint8_t *keep; /* NULL, or one byte per pixel of the picture presented next: non-zero where the game
+                          * drew over the frame (text, a pointer); those pixels are shown from the picture */
+    int keep_count;      /* how many */
+} HostMovie;
+void host_movie(const HostMovie *m);
 
 /* audio: the core produces signed 16-bit stereo at host_audio_rate() and pushes it here */
 int host_audio_rate(void);
@@ -75,6 +94,10 @@ void rt_mouse_motion(int dx, int dy);
  * handler); such a program draws its own pointer, so the front end may hide the system's.  The launcher does
  * not use the mouse and draws no pointer. */
 int rt_mouse_used(void);
+/* the widescreen mission view: the shape (aw:ah, for example the window's client area or the screen) that
+ * the front end can fill.  The missions are then presented up to that wide (see host_present()); everything
+ * else stays 4:3.  0, 0 (the default): off, every picture is the 4:3 screen. */
+void rt_set_wide(int aw, int ah);
 /* pause/resume the game thread at its next poll (e.g. while a modal dialog is open) */
 void rt_set_paused(int paused);
 

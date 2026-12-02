@@ -97,6 +97,10 @@ void rt_trace_leave(uint32_t addr);
 #define RT_LEAVE(a) ((void)0)
 #endif
 
+/* a function the game layer wants to know about (tools/recomp.py --hook) was entered */
+void rt_hook(int id);
+#define RT_HOOK(n) rt_hook(n)
+
 #define POLL()                       \
     do {                             \
         if (--rt_poll_budget <= 0) { \

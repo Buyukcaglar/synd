@@ -17,6 +17,9 @@ static uint8_t g_dac[256][3], g_dac_widx, g_dac_ridx, g_dac_comp, g_dac_rcomp, g
 static uint8_t g_misc = 0x63;
 static int g_mode = 3;
 int vga_retrace_reads;
+#ifdef RT_TRACE_CALLS
+void rt_trace_vga_write(void); /* core.c: the development profile */
+#endif
 
 /* ---- standard register sets (as the BIOS programs them) --------------------------------------------- */
 typedef struct ModeRegs {
@@ -199,6 +202,9 @@ void vga_write8(uint32_t a, uint8_t v)
     uint32_t off;
     int p;
     uint8_t mask = g_seq[2] & 0x0F;
+#ifdef RT_TRACE_CALLS
+    rt_trace_vga_write();
+#endif
     if (!map_offset(a, &off)) return;
     if (g_seq[4] & 0x08) { /* chain 4: the mode 13h fast path */
         p = (int)(off & 3u);
@@ -402,6 +408,16 @@ int vga_mode(void)
 }
 
 /* ---- rendering ------------------------------------------------------------------------------------------ */
+void vga_colour_indices(uint8_t idx[16])
+{
+    int i;
+    for (i = 0; i < 16; i++) {
+        uint8_t a = g_attr[i & g_attr[0x12] & 0x0F] & 0x3F;
+        idx[i] = (g_attr[0x10] & 0x80) ? (uint8_t)((a & 0x0F) | ((g_attr[0x14] & 0x0F) << 4))
+                                       : (uint8_t)(a | ((g_attr[0x14] & 0x0C) << 4));
+    }
+}
+
 int vga_render(uint8_t *pixels, int *w, int *h, uint32_t *palette)
 {
     int i, chars, vdisp, row_h, rows, y, x;
