@@ -90,8 +90,8 @@ written to, both go to `%LOCALAPPDATA%\Syndicate64` (Windows) or `~/Library/Appl
 |---|---|---|
 | Full screen (on the display the window is on) | Alt+Enter, or the window menu | Ctrl+Cmd+F, the green button, or View > Full Screen |
 | CRT scanlines (off at first, remembered) | Alt+S, or the window menu | Cmd+Shift+S, or View > CRT Scanlines |
-| Widescreen missions (on at first, remembered) | Alt+W, or the window menu | not yet |
-| HD cutscenes (with a `Movies` folder; remembered) | Alt+H, or the window menu | not yet |
+| Widescreen missions (on at first, remembered) | Alt+W, or the window menu | Cmd+Shift+W, or View > Widescreen Missions |
+| HD cutscenes (with a `Movies` folder; remembered) | Alt+H, or the window menu | Cmd+Shift+H, or View > HD Cutscenes |
 | About | the window menu (Alt+Space) | the app menu |
 | The game's Alt key | Alt | Option |
 | Right button | right click | right click or Ctrl+click |
@@ -103,10 +103,11 @@ need Fn unless they are set to act as standard function keys.
 
 ## Widescreen missions
 
-New in 1.1, Windows only for now.  A mission fills the window or the screen instead of a 4:3 picture: the city
+New in 1.1.  A mission fills the window or the screen instead of a 4:3 picture: the city
 view gets more columns to the left and to the right (a 16:9 screen shows 704x400 instead of 640x400 game pixels,
 21:9 shows 928x400, at most 1152x400; a 16:10 screen is filled exactly by the original 640x400).  Menus,
-briefings and cutscenes stay 4:3.  Alt+W or "Widescreen missions" in the window menu switches it.
+briefings and cutscenes stay 4:3.  Alt+W or "Widescreen missions" in the window menu switches it (on the Mac:
+Cmd+Shift+W or View > Widescreen Missions).
 
 The game's drawing code is not changed for it.  Every frame the game's own functions draw the view again with
 the camera moved to the side, and the added columns are taken from those pictures; the program's memory is put
@@ -117,7 +118,7 @@ but cannot be clicked.
 
 ## HD cutscenes
 
-New in 1.1, Windows only for now.  With a folder `Movies` next to `Syndicate64.exe` the intro, the end-of-game
+New in 1.1.  With a folder `Movies` next to `Syndicate64.exe` (or `Syndicate64.app`) the intro, the end-of-game
 animations and the menu transitions are shown from video files while the game plays them as always: its sound,
 its timing, its keys.  What the game draws over an animation (the intro's text in the game's language, menu
 text, the pointer) is drawn over the video.  Animations without a file play as before.
@@ -126,14 +127,16 @@ text, the pointer) is drawn over the video.  Animations without a file play as b
 games, AI upscaled to 2880x2160.
 
 1. Download `Syndicate64-HD-Cutscenes-1.0.zip` there (about 310 MB).
-2. Unpack it next to `Syndicate64.exe`, so that there is a folder `Movies` with `INTRO.mp4`, `MTITLE.mp4` and
-   the others beside the program.  (Any other place works with `Syndicate64.exe --movie-dir <folder>`.)
-3. Start the program.  Alt+H or "HD cutscenes" in the window menu switches between the videos and the original
-   animations; the entry is only there when the folder was found.
+2. Unpack it next to `Syndicate64.exe` (or `Syndicate64.app`), so that there is a folder `Movies` with
+   `INTRO.mp4`, `MTITLE.mp4` and the others beside the program.  (Any other place works with
+   `--movie-dir <folder>`.)
+3. Start the program.  Alt+H or "HD cutscenes" in the window menu (on the Mac: Cmd+Shift+H or View > HD
+   Cutscenes) switches between the videos and the original animations; the entry is only there when the folder
+   was found.
 
 The pack needs version 1.1 or later of the program and still your own copy of the game: it replaces pictures
-only, the game plays its own sound and music.  The videos are decoded with Media Foundation, which is part of
-Windows.
+only, the game plays its own sound and music.  The videos are decoded with Media Foundation on Windows and
+AVFoundation on the Mac, both part of the system.
 
 **Your own upscales** (Python 3, ffmpeg and the game files in `_references/dos`):
 

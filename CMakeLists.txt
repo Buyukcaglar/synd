@@ -149,6 +149,7 @@ elseif(APPLE)
   # the game: Syndicate64.app (both games in one program)
   add_executable(syndicate64 MACOSX_BUNDLE
     src/platform/macos/macos_main.m
+    src/platform/macos/macos_movie.m
     src/platform/posix/posix_sys.c
     "${SYN_ICNS}")
   set_target_properties(syndicate64 PROPERTIES
@@ -162,7 +163,8 @@ elseif(APPLE)
   target_compile_definitions(syndicate64 PRIVATE SYN_VERSION="${SYN_VERSION}")
   target_compile_options(syndicate64 PRIVATE -Wall -fobjc-arc)
   target_link_libraries(syndicate64 PRIVATE syncore synvideo
-    "-framework Cocoa" "-framework AudioToolbox" "-framework CoreGraphics" "-framework QuartzCore")
+    "-framework Cocoa" "-framework AudioToolbox" "-framework CoreGraphics" "-framework QuartzCore"
+    "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo")
   # the private build: the pack in Contents/Resources, mapped into memory at start
   if(SYN_EMBED_GAME)
     target_sources(syndicate64 PRIVATE "${SYN_PAK}")

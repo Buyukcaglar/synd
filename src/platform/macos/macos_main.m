@@ -4,22 +4,25 @@
  * ways a Mac does things:
  *
  * - the window and its About box follow the system's dark or light appearance (AppKit does this by itself);
- * - the View menu has "Full Screen" (Ctrl+Cmd+F, native macOS full screen on the window's own display) and
- *   "CRT Scanlines" (Cmd+Shift+S; off at first, remembered in Syndicate64.ini); the app menu has the About box;
+ * - the View menu has "Full Screen" (Ctrl+Cmd+F, native macOS full screen on the window's own display),
+ *   "CRT Scanlines" (Cmd+Shift+S; off at first, remembered in Syndicate64.ini), "Widescreen Missions"
+ *   (Cmd+Shift+W; on at first, remembered) and, with a Movies folder, "HD Cutscenes" (Cmd+Shift+H; on at first,
+ *   remembered); the app menu has the About box;
  * - in full screen the pointer stays on the picture while the game has the focus (free in menus, dialogs and
  *   when another app is active);
  * - Option is the game's Alt; Cmd shortcuts belong to the app and no key of a shortcut reaches the game;
  * - Ctrl+click is the right button, as on every Mac.
  *
  *   Syndicate64.app/Contents/MacOS/Syndicate64 [--game-dir DIR] [--user-dir DIR] [--start "SYNDICAT\MAIN.EXE /args"]
- *                                             [--log FILE] [--verbose N] [--fullscreen]
+ *                                             [--movie-dir DIR] [--log FILE] [--verbose N] [--fullscreen]
  *
  * The original game files are built into a private build (SYN_EMBED_GAME: Contents/Resources/syndgame.pak,
  * mapped into memory) and used unless --game-dir names a folder.  Without them the folder of the original game
  * is looked for next to the app, in _references/dos above it (a source checkout), and in the folder chosen last
  * time; otherwise the player picks it.  Saved games go to a Save folder next to the app and the settings to
  * Syndicate64.ini beside it; where that folder cannot be written to (a read-only volume, or App Translocation of
- * a downloaded app) both go to ~/Library/Application Support/Syndicate64. */
+ * a downloaded app) both go to ~/Library/Application Support/Syndicate64.  The high-resolution cutscenes are
+ * read from a Movies folder next to the app (or --movie-dir DIR) and decoded with AVFoundation (macos_movie.m). */
 #import <AudioToolbox/AudioToolbox.h>
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
@@ -36,8 +39,11 @@
 #include <unistd.h>
 
 #include "../../game/game.h"
+#include "../../game/movies.h"
 #include "../../rt/host.h"
 #include "../../video/crt.h"
+#include "../../video/scale.h"
+#include "macos_movie.h"
 
 #ifdef SYN_DEVTEST
 #include "macos_devtest.h"
@@ -65,6 +71,7 @@ static char g_ini[PATH_MAX]; /* Syndicate64.ini: next to the app, else in ~/Libr
 
 static void update_pause(void);
 static void update_capture(void);
+static void apply_wide(void);
 
 /* runs `b` on the main thread in every run loop mode the app uses, a modal dialog's included (GCD's main queue
  * waits while a dialog runs; the frame updates and an error report must not) */
@@ -169,7 +176,7 @@ static void ini_set(const char *section, const char *key, const char *value)
 }
 
 /* ==== the picture ======================================================================================= */
-#define FRAME_MAX_W 640
+#define FRAME_MAX_W HOST_WIDE_MAX_W /* the widescreen mission view; everything else is at most 640 */
 #define FRAME_MAX_H 480
 static os_unfair_lock g_frame_lock = OS_UNFAIR_LOCK_INIT;
 static uint32_t g_frame[FRAME_MAX_W * FRAME_MAX_H];
@@ -183,11 +190,14 @@ static atomic_int g_present_pending;
 @end
 static SynView *g_view;
 
-/* high-resolution movies of the cutscenes (src/game/movies.c): no player on the Mac yet, the game's own
- * picture is shown */
-void host_movie(const HostMovie *m)
+/* one update waits on the main thread at most; it shows the newest frame */
+static void request_show(void)
 {
-    (void)m;
+    if (atomic_exchange(&g_present_pending, 1) == 0)
+        on_main(^{
+          atomic_store(&g_present_pending, 0);
+          [g_view showFrame];
+        }, 0);
 }
 
 void host_present(const uint8_t *pixels, int w, int h, const uint32_t *palette)
@@ -199,12 +209,51 @@ void host_present(const uint8_t *pixels, int w, int h, const uint32_t *palette)
     g_fw = w;
     g_fh = h;
     os_unfair_lock_unlock(&g_frame_lock);
-    /* one update waits on the main thread at most; it shows the newest frame */
-    if (atomic_exchange(&g_present_pending, 1) == 0)
-        on_main(^{
-          atomic_store(&g_present_pending, 0);
-          [g_view showFrame];
-        }, 0);
+    request_show();
+}
+
+/* ---- high-resolution movies of the cutscenes (src/game/movies.c, macos_movie.m) ----
+ * The core says which frame of which movie stands for the picture it presents next; the decoder thread
+ * delivers it; showFrame shows it scaled to the picture's place, with the game's own pixels (the intro's text,
+ * a pointer) on top where the core marked them.  As on Windows. */
+#define MV_W 320
+#define MV_H 200
+static int g_wide_on = 1;                   /* the widescreen mission view ([video] widescreen) */
+static int g_hd_on = 1;                     /* the player's setting ([video] hdmovies in the settings file) */
+static char g_movie_dir[PATH_MAX];          /* the Movies folder, when there is one */
+static int g_mv_on, g_mv_fade, g_mv_keep_n; /* under g_frame_lock, as the keep mask */
+static char g_mv_path[1100];
+static uint8_t g_mv_keep[MV_W * MV_H];
+/* the main thread's own: the movie frame scaled last, kept while the frame, the size and the fade stay */
+static Scaler *g_sc;
+static CGImageRef g_sc_img;
+static const uint32_t *g_sc_pix; /* the pixels of g_sc_img */
+static unsigned g_sc_serial;
+static int g_sc_w, g_sc_h, g_sc_fade;
+static char g_sc_path[1100];
+static uint32_t g_mv_game[MV_W * MV_H];
+static uint8_t g_mv_mask[MV_W * MV_H];
+#define SCALE_CHUNK_ROWS 48
+
+void host_movie(const HostMovie *m)
+{
+    int show = m != NULL && m->frame >= 0;
+    os_unfair_lock_lock(&g_frame_lock);
+    g_mv_on = show;
+    if (show) {
+        snprintf(g_mv_path, sizeof g_mv_path, "%s", m->path);
+        g_mv_fade = m->fade;
+        g_mv_keep_n = m->keep != NULL ? m->keep_count : 0;
+        if (g_mv_keep_n > 0) memcpy(g_mv_keep, m->keep, sizeof g_mv_keep);
+    }
+    os_unfair_lock_unlock(&g_frame_lock);
+    /* frame -1: the game opened the animation and will play it soon; its first frame is decoded ahead */
+    if (g_movie_dir[0]) mmovie_want(m != NULL ? m->path : NULL, show ? m->frame : 0, m != NULL ? m->frames : 0);
+}
+
+static void movie_notify(void)
+{
+    request_show();
 }
 
 /* ---- the CRT scanline filter (src/video/crt.c), off unless chosen in the View menu ---- */
@@ -651,17 +700,20 @@ static void update_capture(void)
 {
 }
 
-/* the largest 4:3 rectangle in the view, centred, on whole device pixels */
+/* the shape of the picture shown last (main thread): 4:3, or w:400 for the widescreen mission view (host.h) */
+static int g_shape_w = 4, g_shape_h = 3;
+
+/* the largest rectangle of the picture's shape in the view, centred, on whole device pixels */
 - (NSRect)pictureRect
 {
     NSRect b = self.bounds, r;
     CGFloat w, h;
-    if (b.size.width * 3 >= b.size.height * 4) {
+    if (b.size.width * g_shape_h >= b.size.height * g_shape_w) {
         h = b.size.height;
-        w = h * 4 / 3;
+        w = h * g_shape_w / g_shape_h;
     } else {
         w = b.size.width;
-        h = w * 3 / 4;
+        h = w * g_shape_h / g_shape_w;
     }
     r = NSMakeRect((b.size.width - w) / 2, (b.size.height - h) / 2, w, h);
     return [self backingAlignedRect:r options:NSAlignAllEdgesNearest];
@@ -690,23 +742,119 @@ static void show_stats(uint64_t t0, int dw, int dh)
     }
 }
 
+/* the movie frame for the picture at `dw` x `dh` device pixels (a new reference), or NULL (the game's picture
+ * is shown then).  The game's own pixels (g_mv_game) go over it where g_mv_mask says (keep_n of them). */
+static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *path)
+{
+    const uint32_t *pix;
+    int w, h, x, y, pass;
+    unsigned serial;
+    uint32_t *out;
+    size_t bytes = (size_t)dw * (size_t)dh * 4u;
+    if (dw < 16 || dh < 16) return NULL;
+    if (!mmovie_lock(path, &pix, &w, &h, &serial)) return NULL;
+    if (g_sc_img == NULL || serial != g_sc_serial || dw != g_sc_w || dh != g_sc_h || fade != g_sc_fade ||
+        strcmp(path, g_sc_path) != 0) {
+        if (g_sc_img != NULL) CGImageRelease(g_sc_img);
+        g_sc_img = NULL;
+        g_sc_pix = NULL;
+        out = (uint32_t *)malloc(bytes);
+        if (g_sc == NULL) g_sc = scale_create();
+        if (out == NULL || g_sc == NULL || !scale_prepare(g_sc, pix, w, h, w, dw, dh, fade)) {
+            mmovie_unlock();
+            free(out);
+            return NULL;
+        }
+        for (pass = 0; pass < scale_passes(g_sc); pass++) {
+            /* the rows in chunks over all cores */
+            int rows = scale_pass_rows(g_sc, pass);
+            Scaler *sc = g_sc;
+            dispatch_apply((size_t)(rows + SCALE_CHUNK_ROWS - 1) / SCALE_CHUNK_ROWS, DISPATCH_APPLY_AUTO, ^(size_t i) {
+              int y0 = (int)i * SCALE_CHUNK_ROWS, y1 = y0 + SCALE_CHUNK_ROWS < rows ? y0 + SCALE_CHUNK_ROWS : rows;
+              scale_run(sc, pass, y0, y1, out, dw);
+            });
+        }
+        g_sc_img = make_image(out, dw, dh); /* owns `out` now */
+        if (g_sc_img == NULL) {
+            mmovie_unlock();
+            return NULL;
+        }
+        g_sc_pix = out;
+        g_sc_serial = serial;
+        g_sc_w = dw;
+        g_sc_h = dh;
+        g_sc_fade = fade;
+        snprintf(g_sc_path, sizeof g_sc_path, "%s", path);
+    }
+    mmovie_unlock();
+    if (keep_n <= 0) return CGImageRetain(g_sc_img);
+    out = (uint32_t *)malloc(bytes);
+    if (out == NULL) return CGImageRetain(g_sc_img);
+    memcpy(out, g_sc_pix, bytes);
+    {
+        /* the game's own pixels on top, each as the block it is at this size */
+        for (y = 0; y < dh; y++) {
+            int sy = y * MV_H / dh;
+            const uint8_t *mrow = g_mv_mask + sy * MV_W;
+            const uint32_t *grow = g_mv_game + sy * MV_W;
+            uint32_t *o = out + (size_t)y * (size_t)dw;
+            if (memchr(mrow, 1, MV_W) == NULL) continue;
+            for (x = 0; x < dw; x++) {
+                int sx = x * MV_W / dw;
+                if (mrow[sx]) o[x] = grow[sx];
+            }
+        }
+    }
+    return make_image(out, dw, dh);
+}
+
 - (void)showFrame
 {
     uint64_t t0 = host_time_us();
-    [self checkGameMouse];
-    NSRect r = [self pictureRect];
-    NSRect px = [self convertRectToBacking:r];
-    int fw, fh, dw = (int)(px.size.width + 0.5), dh = (int)(fabs(px.size.height) + 0.5);
+    NSRect r, px;
+    int fw, fh, dw, dh, mv = 0, fade = 256, keep_n = 0, sw, sh;
+    char path[1100];
     uint32_t *src;
     CGImageRef img = NULL;
+    [self checkGameMouse];
     os_unfair_lock_lock(&g_frame_lock);
     fw = g_fw;
     fh = g_fh;
     src = fw > 0 ? (uint32_t *)malloc((size_t)fw * (size_t)fh * 4u) : NULL;
     if (src != NULL) memcpy(src, g_frame, (size_t)fw * (size_t)fh * 4u);
+    if (g_hd_on && g_movie_dir[0] && g_mv_on && fw == MV_W && fh == MV_H) {
+        mv = 1;
+        memcpy(path, g_mv_path, sizeof path);
+        fade = g_mv_fade;
+        keep_n = g_mv_keep_n;
+        if (keep_n > 0) {
+            memcpy(g_mv_mask, g_mv_keep, sizeof g_mv_mask);
+            memcpy(g_mv_game, g_frame, sizeof g_mv_game);
+        }
+    }
     os_unfair_lock_unlock(&g_frame_lock);
     if (src == NULL) return;
-    if (g_crt_on && dw > 0 && dh > 0) {
+    /* the picture's shape: the widescreen mission view is w:400 with square pixels, everything else 4:3 */
+    sw = fh == 400 && fw >= 640 ? fw : 4;
+    sh = fh == 400 && fw >= 640 ? 400 : 3;
+    if (sw != g_shape_w || sh != g_shape_h) {
+        g_shape_w = sw;
+        g_shape_h = sh;
+        [self.window invalidateCursorRectsForView:self];
+        if (g_captured) {
+            g_cap_pos = clamp_to_picture(g_cap_pos);
+            send_pos(g_cap_pos);
+        }
+    }
+    r = [self pictureRect];
+    px = [self convertRectToBacking:r];
+    dw = (int)(px.size.width + 0.5);
+    dh = (int)(fabs(px.size.height) + 0.5);
+    if (mv && (img = movie_image(dw, dh, fade, keep_n, path)) != NULL) {
+        free(src);
+        src = NULL;
+    }
+    if (img == NULL && g_crt_on && dw > 0 && dh > 0) {
         uint32_t *dst;
         if (g_crt == NULL) g_crt = crt_create();
         if (g_crt != NULL && crt_prepare(g_crt, src, fw, fh, dw, dh) &&
@@ -737,6 +885,7 @@ static void show_stats(uint64_t t0, int dw, int dh)
 {
     [super setFrameSize:size];
     [self.window invalidateCursorRectsForView:self];
+    apply_wide();
     [self showFrame];
 }
 
@@ -908,12 +1057,24 @@ static void show_stats(uint64_t t0, int dw, int dh)
 #ifdef SYN_DEVTEST
 void macos_state(char *out, size_t n)
 {
-    snprintf(out, n, "gamemouse=%d full=%d captured=%d modal=%d minimized=%d menu=%d crt=%d buttons=%d active=%d key=%d",
-             g_game_mouse, g_full,
-             g_captured, g_modal, g_minimized, g_in_menu, g_crt_on, g_buttons, NSApp.isActive ? 1 : 0,
-             g_window.isKeyWindow ? 1 : 0);
+    snprintf(out, n,
+             "gamemouse=%d full=%d captured=%d modal=%d minimized=%d menu=%d crt=%d wide=%d hd=%d movies=%d "
+             "frame=%dx%d movie=%d buttons=%d active=%d key=%d",
+             g_game_mouse, g_full, g_captured, g_modal, g_minimized, g_in_menu, g_crt_on, g_wide_on, g_hd_on,
+             g_movie_dir[0] != 0, g_fw, g_fh, g_mv_on, g_buttons, NSApp.isActive ? 1 : 0, g_window.isKeyWindow ? 1 : 0);
 }
 #endif
+
+/* the widescreen mission view fills the view (the window, or the screen in full screen): the core is told its
+ * shape */
+static void apply_wide(void)
+{
+    NSSize s = g_view != nil ? g_view.bounds.size : NSZeroSize;
+    if (!g_wide_on || s.width < 1 || s.height < 1)
+        rt_set_wide(0, 0);
+    else
+        rt_set_wide((int)(s.width + 0.5), (int)(s.height + 0.5));
+}
 
 /* ==== the About box ====================================================================================== */
 static NSString *const g_license =
@@ -1053,10 +1214,30 @@ static void about(void)
     [g_view showFrame];
 }
 
+- (void)toggleWide:(id)sender
+{
+    (void)sender;
+    g_wide_on = !g_wide_on;
+    apply_wide();
+    ini_set("video", "widescreen", g_wide_on ? "1" : "0");
+    [g_view showFrame];
+}
+
+- (void)toggleHd:(id)sender
+{
+    (void)sender;
+    g_hd_on = !g_hd_on;
+    movies_set_enabled(g_hd_on);
+    ini_set("video", "hdmovies", g_hd_on ? "1" : "0");
+    [g_view showFrame];
+}
+
 - (BOOL)validateMenuItem:(NSMenuItem *)item
 {
     if (item.action == @selector(toggleFull:)) item.state = g_full ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(toggleCrt:)) item.state = g_crt_on ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(toggleWide:)) item.state = g_wide_on ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(toggleHd:)) item.state = g_hd_on ? NSControlStateValueOn : NSControlStateValueOff;
     return YES;
 }
 
@@ -1178,6 +1359,7 @@ static void about(void)
 - (void)applicationWillTerminate:(NSNotification *)n
 {
     audio_stop();
+    mmovie_shutdown();
     if (g_logfile != NULL) fflush(g_logfile);
 }
 @end
@@ -1211,6 +1393,9 @@ static void build_menus(AppDelegate *d)
 
     [view addItem:item(@"Full Screen", @selector(toggleFull:), @"f", cmd | NSEventModifierFlagControl, d)];
     [view addItem:item(@"CRT Scanlines", @selector(toggleCrt:), @"s", cmd | NSEventModifierFlagShift, d)];
+    [view addItem:item(@"Widescreen Missions", @selector(toggleWide:), @"w", cmd | NSEventModifierFlagShift, d)];
+    if (g_movie_dir[0]) /* only with a Movies folder */
+        [view addItem:item(@"HD Cutscenes", @selector(toggleHd:), @"h", cmd | NSEventModifierFlagShift, d)];
     m = [[NSMenuItem alloc] init];
     m.submenu = view;
     [bar addItem:m];
@@ -1356,7 +1541,16 @@ const uint8_t *host_game_pack(size_t *size)
 }
 
 /* ==== start ============================================================================================== */
-static NSString *g_arg_game_dir, *g_arg_user_dir;
+static NSString *g_arg_game_dir, *g_arg_user_dir, *g_arg_movie_dir;
+
+/* the high-resolution movies: the folder Movies next to the app, unless --movie-dir names another */
+static void find_movies(void)
+{
+    NSString *d = g_arg_movie_dir ?: [app_dir() stringByAppendingPathComponent:@"Movies"];
+    BOOL isdir = NO;
+    if ([NSFileManager.defaultManager fileExistsAtPath:d isDirectory:&isdir] && isdir)
+        snprintf(g_movie_dir, sizeof g_movie_dir, "%s", d.fileSystemRepresentation);
+}
 
 static void start_game_thread(void)
 {
@@ -1393,6 +1587,13 @@ static void start_game_thread(void)
     }
     if (user == nil) user = save_dir();
     g_crt_on = ini_get("video", "crt", v, sizeof v) && atoi(v) != 0;
+    g_wide_on = !ini_get("video", "widescreen", v, sizeof v) || atoi(v) != 0;
+    if (g_movie_dir[0]) {
+        g_opt.movie_dir = g_movie_dir;
+        g_hd_on = !ini_get("video", "hdmovies", v, sizeof v) || atoi(v) != 0;
+        movies_set_enabled(g_hd_on);
+        mmovie_set_notify(movie_notify);
+    }
     [NSFileManager.defaultManager createDirectoryAtPath:user withIntermediateDirectories:YES attributes:nil error:nil];
     snprintf(g_game_dir, sizeof g_game_dir, "%s", game != nil ? game.fileSystemRepresentation : "");
     snprintf(g_user_dir, sizeof g_user_dir, "%s", user.fileSystemRepresentation);
@@ -1406,6 +1607,8 @@ static void start_game_thread(void)
         snprintf(line, sizeof line, "user folder: %s", g_user_dir);
         host_log(line);
         snprintf(line, sizeof line, "settings: %s", g_ini);
+        host_log(line);
+        snprintf(line, sizeof line, "movies: %s", g_movie_dir[0] ? g_movie_dir : "(none)");
         host_log(line);
     }
 
@@ -1426,6 +1629,7 @@ static void start_game_thread(void)
     g_view = [[SynView alloc] initWithFrame:NSMakeRect(0, 0, 320 * scale, 240 * scale)];
     g_window.contentView = g_view;
     [g_window makeFirstResponder:g_view];
+    apply_wide();
     [g_window center];
     [g_window makeKeyAndOrderFront:nil];
     [g_view performSelector:@selector(idleHide) withObject:nil afterDelay:2.0]; /* the launcher has no pointer */
@@ -1460,6 +1664,9 @@ int main(int argc, char **argv)
             } else if (!strcmp(a, "--user-dir")) {
                 g_arg_user_dir = @(v);
                 i++;
+            } else if (!strcmp(a, "--movie-dir")) {
+                g_arg_movie_dir = @(v);
+                i++;
             } else if (!strcmp(a, "--start")) {
                 char *c;
                 snprintf(start, sizeof start, "%s", v);
@@ -1483,6 +1690,7 @@ int main(int argc, char **argv)
         [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"NSFullScreenMenuItemEverywhere"];
         NSWindow.allowsAutomaticWindowTabbing = NO;
         app.delegate = d;
+        find_movies();
         build_menus(d);
         [app run];
     }
