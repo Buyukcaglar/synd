@@ -41,6 +41,8 @@ static unsigned g_want_serial;
 static Frame g_shown;              /* published: read under the lock */
 static wchar_t g_shown_path[1100];
 static unsigned g_shown_serial;    /* changes with every published frame */
+static LONGLONG g_shown_total;     /* the length of the movie the published frame is of */
+static wchar_t g_fail_path[1100];  /* the movie that could not be opened last */
 
 /* the thread's own */
 static IMFSourceReader *g_reader;
@@ -238,6 +240,7 @@ static void publish(Frame *f, const wchar_t *path)
     AcquireSRWLockExclusive(&g_lock);
     old = g_shown;
     g_shown = *f;
+    g_shown_total = g_duration;
     wcsncpy(g_shown_path, path, 1099);
     g_shown_serial++;
     ReleaseSRWLockExclusive(&g_lock);
@@ -271,9 +274,19 @@ static DWORD WINAPI movie_thread(LPVOID unused)
         frames = g_want_frames;
         shown_ok = wcscmp(g_shown_path, path) == 0;
         ReleaseSRWLockExclusive(&g_lock);
+        if (!mf && path[0] != 0) {
+            AcquireSRWLockExclusive(&g_lock);
+            wcscpy(g_fail_path, path);
+            ReleaseSRWLockExclusive(&g_lock);
+        }
         if (!mf || path[0] == 0 || frames <= 0) continue;
         if (wcscmp(path, g_open_path) != 0 || (g_reader == NULL && !g_open_failed)) {
-            if (!open_reader(path)) continue;
+            if (!open_reader(path)) {
+                AcquireSRWLockExclusive(&g_lock);
+                wcscpy(g_fail_path, path);
+                ReleaseSRWLockExclusive(&g_lock);
+                continue;
+            }
         }
         if (g_reader == NULL) continue;
         t = (LONGLONG)(((double)frame + 0.5) * (double)g_duration / (double)frames);
@@ -336,13 +349,43 @@ void wmovie_want(const char *path_utf8, int frame, int frames)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+/* under the lock: the published frame is of this movie and is the wanted picture or one right beside it.  An
+ * older one (the decoder is still opening the file or catching up, or the movie is played again) is not shown:
+ * the game's own picture is the right one then. */
+static int fresh(const wchar_t *path)
+{
+    LONGLONG t, slack;
+    if (!g_shown.valid || wcscmp(path, g_shown_path) != 0) return 0;
+    if (wcscmp(path, g_want_path) != 0 || g_want_frames <= 0) return 1;
+    t = (LONGLONG)(((double)g_want_frame + 0.5) * (double)g_shown_total / (double)g_want_frames);
+    if (t >= g_shown_total) t = g_shown_total - 1;
+    slack = 3 * g_shown.dur;
+    return g_shown.ts - slack <= t && t < g_shown.ts + g_shown.dur + slack;
+}
+
+void wmovie_wait(const char *path_utf8, int ms)
+{
+    wchar_t path[1100];
+    DWORD t0 = GetTickCount();
+    MultiByteToWideChar(CP_UTF8, 0, path_utf8, -1, path, 1100);
+    path[1099] = 0;
+    for (;;) {
+        int done;
+        AcquireSRWLockShared(&g_lock);
+        done = g_thread == NULL || g_quit || fresh(path) || wcscmp(path, g_fail_path) == 0;
+        ReleaseSRWLockShared(&g_lock);
+        if (done || (int)(GetTickCount() - t0) >= ms) return;
+        Sleep(2);
+    }
+}
+
 int wmovie_lock(const char *path_utf8, const uint32_t **pix, int *w, int *h, unsigned *serial)
 {
     wchar_t path[1100];
     MultiByteToWideChar(CP_UTF8, 0, path_utf8, -1, path, 1100);
     path[1099] = 0;
     AcquireSRWLockShared(&g_lock);
-    if (!g_shown.valid || wcscmp(path, g_shown_path) != 0) {
+    if (!fresh(path)) {
         ReleaseSRWLockShared(&g_lock);
         return 0;
     }

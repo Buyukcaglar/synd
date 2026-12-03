@@ -186,6 +186,9 @@ void host_movie(const HostMovie *m)
     ReleaseSRWLockExclusive(&g_frame_lock);
     /* frame -1: the game opened the animation and will play it soon; its first frame is decoded ahead */
     wmovie_want(m != NULL ? m->path : NULL, show ? m->frame : 0, m != NULL ? m->frames : 0);
+    /* the game waits here (it is opening the animation file) until the movie is open and its first frame is
+     * decoded: a large file takes a second or two, and the animation would start with the game's own picture */
+    if (m != NULL && !show) wmovie_wait(m->path, 5000);
 }
 
 static void movie_notify(void)
