@@ -16,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "macos_movie.h"
 
@@ -43,6 +45,8 @@ static unsigned g_want_serial;
 static Frame g_shown; /* published: read under the lock */
 static char g_shown_path[PATH_LEN];
 static unsigned g_shown_serial; /* changes with every published frame */
+static double g_shown_total;    /* the length of the movie the published frame is of */
+static char g_fail_path[PATH_LEN]; /* the movie that could not be opened last */
 
 /* the thread's own */
 static AVURLAsset *g_asset;
@@ -235,6 +239,7 @@ static void publish(Frame *f, const char *path)
     pthread_mutex_lock(&g_lock);
     old = g_shown;
     g_shown = *f;
+    g_shown_total = g_duration;
     snprintf(g_shown_path, sizeof g_shown_path, "%s", path);
     g_shown_serial++;
     pthread_mutex_unlock(&g_lock);
@@ -268,7 +273,12 @@ static void *movie_thread(void *unused)
             pthread_mutex_unlock(&g_lock);
             if (path[0] == 0 || frames <= 0) continue;
             if (strcmp(path, g_open_path) != 0 || (g_asset == nil && !g_open_failed)) {
-                if (!open_movie(path)) continue;
+                if (!open_movie(path)) {
+                    pthread_mutex_lock(&g_lock);
+                    memcpy(g_fail_path, path, sizeof path);
+                    pthread_mutex_unlock(&g_lock);
+                    continue;
+                }
             }
             if (g_asset == nil) continue;
             t = ((double)frame + 0.5) * g_duration / (double)frames;
@@ -323,10 +333,40 @@ void mmovie_want(const char *path_utf8, int frame, int frames)
     pthread_mutex_unlock(&g_lock);
 }
 
+/* under the lock: the published frame is of this movie and is the wanted picture or one right beside it.  An
+ * older one (the decoder is still opening the file or catching up, or the movie is played again) is not shown:
+ * the game's own picture is the right one then. */
+static int fresh(const char *path)
+{
+    double t, slack;
+    if (!g_shown.valid || strcmp(path, g_shown_path) != 0) return 0;
+    if (strcmp(path, g_want_path) != 0 || g_want_frames <= 0) return 1;
+    t = ((double)g_want_frame + 0.5) * g_shown_total / (double)g_want_frames;
+    if (t >= g_shown_total) t = g_shown_total - 1e-6;
+    slack = 3 * g_shown.dur;
+    return g_shown.ts - slack <= t && t < g_shown.ts + g_shown.dur + slack;
+}
+
+void mmovie_wait(const char *path_utf8, int ms)
+{
+    struct timespec t0, now;
+    if (path_utf8 == NULL) return;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        int done;
+        pthread_mutex_lock(&g_lock);
+        done = !g_thread_started || g_quit || fresh(path_utf8) || strcmp(path_utf8, g_fail_path) == 0;
+        pthread_mutex_unlock(&g_lock);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (done || (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000 >= ms) return;
+        usleep(2000);
+    }
+}
+
 int mmovie_lock(const char *path_utf8, const uint32_t **pix, int *w, int *h, unsigned *serial)
 {
     pthread_mutex_lock(&g_lock);
-    if (!g_shown.valid || strcmp(path_utf8, g_shown_path) != 0) {
+    if (!fresh(path_utf8)) {
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
