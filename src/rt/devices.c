@@ -161,7 +161,7 @@ uint16_t kbd_bios_shift(void)
 /* ==== mouse =============================================================================================== */
 static int g_mfx = 32768, g_mfy = 32768, g_mbuttons, g_mdx, g_mdy;
 static int g_minx = 0, g_maxx = 639, g_miny = 0, g_maxy = 199;
-int (*rt_mouse_map_x)(int fx, int x);
+void (*rt_mouse_map)(int fx, int fy, int *x, int *y);
 static int g_mx = 320, g_my = 100, g_mouse_set; /* last position set by the game (function 4) */
 static int g_press_count[3], g_release_count[3], g_press_x[3], g_press_y[3], g_rel_x[3], g_rel_y[3];
 static int g_mouse_moved;
@@ -251,8 +251,8 @@ void mouse_get(int *x, int *y, int *buttons)
         *y = g_my;
     } else {
         *x = g_minx + (int)((long long)g_mfx * (g_maxx - g_minx + 1) / 65536);
-        if (rt_mouse_map_x != NULL) *x = rt_mouse_map_x(g_mfx, *x);
         *y = g_miny + (int)((long long)g_mfy * (g_maxy - g_miny + 1) / 65536);
+        if (rt_mouse_map != NULL) rt_mouse_map(g_mfx, g_mfy, x, y);
     }
     if (buttons) *buttons = g_mbuttons;
 }

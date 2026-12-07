@@ -362,6 +362,93 @@ def widescreen(ctx):
 
 
 @test()
+def zoom(ctx):
+    """--view: the city view larger than the game's both ways (zoomed out) and smaller (zoomed in); 32:9 with
+    the game's window at the far right has no line where it starts"""
+    def at_panel(fx, fy, w, h):   # the place on the agents' panel that TO_MISSION clicks, in a w x h picture
+        return '26000:click@%d;%d' % ((6550 * 640 // 65536) * 65536 // w + 1, (18000 * 400 // 65536) * 65536 // h + 1)
+    a = ctx.run('normal', 29, start=SYN, inputs=TO_MISSION, user=os.path.join(ctx.dir, 'u1'))
+    b = ctx.run('out', 29, start=SYN, inputs=TO_MISSION[:-1] + [at_panel(6550, 18000, 2432, 720)],
+                user=os.path.join(ctx.dir, 'u2'), extra=('--view', '2304:720'))
+    n, w = a.last(), b.last()
+    check((w.w, w.h) == (2432, 720), 'the zoomed-out mission is %dx%d, not 2432x720: %s' % (w.w, w.h, name(w)))
+    # the game's window in the middle: 28 cells and 10 rows in; the drawn views around it match it
+    # (a few samples may differ: the agents' numbers flash, and the extra views shift the virtual clock)
+    diff = sum(n.rgb(x, y + 40) != w.rgb(x + 28 * 32, y + 160) for y in range(0, 400, 3) for x in range(129, 640, 3))
+    check(diff <= 20, 'the view differs from the normal one in %d places: %s %s' % (diff, name(n), name(w)))
+    for what, box in (('above', (128 + 896, 0, 128 + 1408, 160)), ('below', (128 + 896, 560, 128 + 1408, 720))):
+        px = [w.rgb(x, y) for x in range(box[0], box[2], 4) for y in range(box[1], box[3], 4)]
+        check(len(set(px)) >= 3, "nothing drawn %s the game's view: %s" % (what, name(w)))
+    c = ctx.run('in', 29, start=SYN, inputs=TO_MISSION[:-1] + [at_panel(6550, 18000, 528, 400)],
+                user=os.path.join(ctx.dir, 'u3'), extra=('--view', '400:300'))
+    f = c.last()
+    check((f.w, f.h) == (528, 400), 'the zoomed-in mission is %dx%d, not 528x400: %s' % (f.w, f.h, name(f)))
+    # 32:9: the pointer far right takes the window to the right end; the column where it starts is the city's
+    d = ctx.run('ultrawide', 33, start=SYN, user=os.path.join(ctx.dir, 'u4'), extra=('--wide', '32:9', '--verbose', '2'),
+                inputs=TO_MISSION[:-1] + ['26000:click@4000;18000', '28000:move@65535;30000',
+                                          '29000:move@40000;30000'])
+    u = d.last()
+    check((u.w, u.h) == (1152, 400), 'the 32:9 mission is %dx%d: %s' % (u.w, u.h, name(u)))
+    check('window at cell 16 of 16' in d.log, 'the window did not reach the right end')
+
+    def hist(x):
+        h = {}
+        for y in range(400):
+            h[u.rgb(x, y)] = h.get(u.rgb(x, y), 0) + 1
+        return h
+    h0, h2 = hist(640), hist(642)
+    dist = sum(abs(h0.get(k, 0) - h2.get(k, 0)) for k in set(h0) | set(h2)) / 400.0
+    check(dist < 0.5, 'column 640 is unlike its neighbours (%.2f): %s' % (dist, name(u)))
+
+
+@test()
+def smooth_motion(ctx):
+    """--smooth 4: a mission comes as sets of pictures, the last one the game's own (as without smooth motion,
+    without the pointer) and the ones before it with the walking agents between their places; the game runs as
+    without it"""
+    walk = TO_MISSION + ['27000:click@36000;42000']
+    a = ctx.run('normal', 30, start=SYN, inputs=walk, user=os.path.join(ctx.dir, 'u1'), every=100,
+                extra=('--wide', '16:9'))
+    b = ctx.run('smooth', 30, start=SYN, inputs=walk, user=os.path.join(ctx.dir, 'u2'), every=100,
+                extra=('--wide', '16:9', '--smooth', '4', '--dump-sets'))
+    check('with smooth motion' in b.log, 'smooth motion did not start in the mission')
+    sets = [l for l in b.log.splitlines() if l.startswith('set: ')]
+    check(len(sets) > 10, 'only %d sets were presented' % len(sets))
+    check(all('pointer 16x16' in l for l in sets[-5:]), "the game's pointer was not taken: " + sets[-1])
+    many = [l for l in sets if int(l.split()[2]) > 1]
+    check(many, 'no set had pictures in between (the agent walks)')
+    # the game's own picture at the same time in both runs: the city view the same but for the pointer (clicked at
+    # 36000;42000); the panel's flashing text and scanner sweep go with the time and are left out
+    own = {t: p for t, p in b.frames if os.path.basename(p).count('_') == 1}
+    common = sorted(set(own) & {t for t, p in a.frames})
+    check(common, 'the two runs have no frame at the same time')
+    n, m = a.at(common[-1]), frames.read_bmp(own[common[-1]])
+    m.path = own[common[-1]]
+    check((n.w, n.h) == (m.w, m.h) == (704, 400), 'the pictures are %dx%d and %dx%d' % (n.w, n.h, m.w, m.h))
+    px, py = 36000 * 704 // 65536, 42000 * 400 // 65536
+    diff = sum(n.rgb(x, y) != m.rgb(x, y) for y in range(0, 400, 3) for x in range(128, 704, 3)
+               if not (px - 8 <= x < px + 24 and py - 8 <= y < py + 24))
+    check(diff <= 20, 'the smooth run ends on another picture (%d places differ): %s %s' % (diff, name(n), name(m)))
+    # a set with pictures in between: each differs from the last one where the agents walk, and only there
+    dumps = {}
+    for f in os.listdir(os.path.join(ctx.dir, 'smooth')):
+        parts = f[:-4].split('_')
+        if f.startswith('frame_') and len(parts) == 4:
+            dumps.setdefault(int(parts[2]), {})[int(parts[3])] = os.path.join(ctx.dir, 'smooth', f)
+    full = [s for s, ph in sorted(dumps.items()) if len(ph) > 1 and len(ph) == max(ph) + 1]
+    check(full, 'no set with pictures in between was dumped')
+    ph = dumps[full[-1]]
+    pics = [frames.read_bmp(ph[i]) for i in sorted(ph)]
+    last = pics[-1]
+    for i, f in enumerate(pics[:-1]):
+        check((f.w, f.h) == (last.w, last.h), 'the pictures of a set differ in size')
+        d = [(x, y) for y in range(0, last.h, 2) for x in range(128, last.w, 2) if f.rgb(x, y) != last.rgb(x, y)]
+        check(d, 'picture %d of set %d is the same as the last one' % (i, full[-1]))
+        check(len(d) < 0.05 * (last.w - 128) * last.h / 4,
+              'picture %d of set %d differs in %d places, not only where the agents are' % (i, full[-1], len(d)))
+
+
+@test()
 def hd_cutscenes(ctx):
     """--movie-dir: the core names the movie frame for the pictures of the intro and of a menu transition"""
     movies = os.path.join(ctx.dir, 'Movies')

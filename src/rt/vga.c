@@ -418,6 +418,15 @@ void vga_colour_indices(uint8_t idx[16])
     }
 }
 
+void vga_palette(uint32_t palette[256])
+{
+    int i;
+    for (i = 0; i < 256; i++) {
+        uint32_t r = g_dac[i][0], g = g_dac[i][1], b = g_dac[i][2];
+        palette[i] = (((r << 2) | (r >> 4)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 2) | (b >> 4));
+    }
+}
+
 int vga_render(uint8_t *pixels, int *w, int *h, uint32_t *palette)
 {
     int i, chars, vdisp, row_h, rows, y, x;
@@ -426,10 +435,7 @@ int vga_render(uint8_t *pixels, int *w, int *h, uint32_t *palette)
     int c256 = (g_attr[0x10] & 0x40) != 0;
     int shift;
     if (!graphics) return 0;
-    for (i = 0; i < 256; i++) {
-        uint32_t r = g_dac[i][0], g = g_dac[i][1], b = g_dac[i][2];
-        palette[i] = (((r << 2) | (r >> 4)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 2) | (b >> 4));
-    }
+    vga_palette(palette);
     chars = g_crtc[1] + 1;
     vdisp = (g_crtc[0x12] | ((g_crtc[7] & 0x02) << 7) | ((g_crtc[7] & 0x40) << 3)) + 1;
     row_h = (g_crtc[9] & 0x1F) + 1;

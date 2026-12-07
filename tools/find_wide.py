@@ -18,12 +18,15 @@ ADDR = re.compile(r'0x[0-9a-f]{6}\b')
 
 # name -> function in syn_main
 FUNCS = {'update': 0x40d2c0, 'cells': 0x40df10, 'sprites': 0x40d450, 'jump': 0x40e300, 'row': 0x438842,
-         'dirty': 0x40d180, 'blit': 0x43f96c, 'labels': 0x40dcb0}
+         'dirty': 0x40d180, 'blit': 0x43f96c, 'labels': 0x40dcb0, 'finish': 0x401ea0, 'pointer': 0x43165e,
+         'ptrpos': 0x431323}
 # name -> (function it is read from, address in syn_main)
 VARS = {'cam_x': ('jump', 0x470000), 'cam_y': ('jump', 0x470002), 'ring_x': ('jump', 0x450ab8),
         'ring_y': ('jump', 0x450ab4), 'buffer': ('blit', 0x445368), 'cache': ('blit', 0x445370),
         'min_x': ('jump', 0x48be32), 'min_y': ('jump', 0x48be34), 'max_x': ('jump', 0x48be36),
-        'max_y': ('jump', 0x48be38)}
+        'max_y': ('jump', 0x48be38), 'grid': ('sprites', 0x47010e),
+        'mouse_x': ('ptrpos', 0x445390), 'mouse_y': ('ptrpos', 0x445392), 'shape': ('pointer', 0x445324),
+        'ptr_x': ('pointer', 0x44505c), 'ptr_y': ('pointer', 0x445060)}
 
 
 def load(mod):
@@ -81,13 +84,14 @@ def main():
     for mod in MODULES:
         r = rows[mod]
         print('    {&%s_module, %s,\n     %s},' % (
-            mod, ', '.join('%s_%06x' % (mod, r[n]) for n in ('cells', 'sprites', 'row', 'dirty', 'labels')),
+            mod, ', '.join('%s_%06x' % (mod, r[n]) for n in ('cells', 'sprites', 'row', 'dirty', 'labels', 'pointer')),
             ', '.join('0x%06xu' % r[n] for n in VARS)))
     print()
     for n in notes:
         print(n)
     for mod in MODULES:
-        print('%-10s --hook %06x=1,%06x=2,%06x=3' % (mod, rows[mod]['update'], rows[mod]['cells'], rows[mod]['labels']))
+        print('%-10s --hook %06x=1,%06x=2,%06x=3,%06x=4' % (mod, rows[mod]['update'], rows[mod]['cells'],
+                                                           rows[mod]['labels'], rows[mod]['finish']))
 
 
 if __name__ == '__main__':

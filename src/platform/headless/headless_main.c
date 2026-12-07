@@ -5,6 +5,7 @@
  *   synd_headless --game-dir DIR [--user-dir DIR] [--start "SYNDICAT\MAIN.EXE /args"] [--seconds N]
  *                 [--dump DIR] [--dump-every MS] [--input "ms:key[:up],..."] [--verbose N] [--log FILE]
  *                 [--wav FILE] [--virtual-time STEP_US] [--movie-dir DIR] [--wide AW:AH]
+ *                 [--view VW:VH] [--smooth N] [--dump-sets]
  *
  * --virtual-time runs on a virtual clock (each clock reading advances it by STEP_US microseconds, a sleep by
  * its length): runs repeat exactly and go as fast as the machine allows; times in --seconds/--input are then
@@ -13,7 +14,12 @@
  * events in --input ("ms:event", comma separated, ms from the start): a key, held for 100 ms, as a scancode in
  * hex (1c = Enter) or a name (enter, esc, space, up, down, left, right, f1..f10, some letters and digits);
  * "key:down" / "key:up" to press or release only; "click@x;y" / "rclick@x;y" (held 150 ms) and "move@x;y"
- * with x, y fractions 0..65535 of the picture. */
+ * with x, y fractions 0..65535 of the picture.
+ *
+ * --smooth N turns on smooth motion with at most N pictures a step (rt_set_smooth).  A mission's sets are then
+ * dumped as their last picture, cut to what a window shows (the panel and the city view, the pointer not drawn);
+ * with --dump-sets every picture of a set that is due is written whole (frame_MS_SERIAL_PHASE.bmp) and the set
+ * is described in the log ("set: ..."). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +37,9 @@ static const char *g_dump_dir;
 static uint32_t g_dump_every = 1000;
 static uint64_t g_start_us, g_end_us, g_next_dump;
 static int g_dump_n;
+static int g_dump_sets;
+static int g_set_due; /* the set being presented is dumped */
+static uint8_t g_crop[HOST_SMOOTH_MAX_W * HOST_SMOOTH_MAX_H];
 
 typedef struct Ev {
     uint32_t ms;
@@ -138,6 +147,42 @@ static void write_bmp(const char *path, const uint8_t *pix, int w, int h, const 
 void host_present(const uint8_t *pixels, int w, int h, const uint32_t *palette)
 {
     uint64_t now = host_time_us();
+    HostMotion m;
+    if (rt_view_motion(&m)) {
+        char path[1024];
+        int cw = 0, ch = 0, y;
+        if (m.phase == 0) g_set_due = g_dump_dir != NULL && now >= g_next_dump;
+        if (!g_set_due) return;
+        if (g_dump_sets) {
+            snprintf(path, sizeof path, "%s/frame_%05u_%u_%d.bmp", g_dump_dir, (unsigned)((now - g_start_us) / 1000u),
+                     m.serial, m.phase);
+            write_bmp(path, pixels, w, h, palette);
+            if (m.phase == 0)
+                fprintf(g_logfile, "set: %u, %d pictures, region %dx%d, view at %d,%d, moved %d,%d, pointer %dx%d at %d,%d\n",
+                        m.serial, m.phases, m.region_w, m.region_h, m.ox, m.oy, m.move_x, m.move_y,
+                        m.cursor ? m.cursor_w : 0, m.cursor ? m.cursor_h : 0, m.hot_x, m.hot_y);
+        }
+        if (m.phase < m.phases - 1) return;
+        /* the last picture as a window shows it at the end of the step: the panel and the city view */
+        if (rt_view_layout(&cw, &ch) && cw > 0 && ch > 0) {
+            int W = 128 + cw, H = ch > 400 ? ch : 400, k;
+            uint8_t black = 0;
+            for (k = 255; k >= 0; k--)
+                if ((palette[k] & 0xFFFFFFu) == 0u) black = (uint8_t)k;
+            for (y = 0; y < H; y++) {
+                uint8_t *d = g_crop + (size_t)y * (size_t)W;
+                if (y < 400) memcpy(d, pixels + (size_t)y * (size_t)w, 128);
+                else memset(d, black, 128);
+                if (y < ch) memcpy(d + 128, pixels + (size_t)(m.oy + y) * (size_t)w + 128 + m.ox, (size_t)cw);
+                else memset(d + 128, black, (size_t)cw);
+            }
+            snprintf(path, sizeof path, "%s/frame_%05u.bmp", g_dump_dir, (unsigned)((now - g_start_us) / 1000u));
+            write_bmp(path, g_crop, W, H, palette);
+        }
+        g_next_dump = now + (uint64_t)g_dump_every * 1000u;
+        g_dump_n++;
+        return;
+    }
     if (g_dump_dir != NULL && now >= g_next_dump) {
         char path[1024];
         snprintf(path, sizeof path, "%s/frame_%05u.bmp", g_dump_dir, (unsigned)((now - g_start_us) / 1000u));
@@ -317,6 +362,14 @@ int main(int argc, char **argv)
             rt_set_wide(aw, ah);
             i++;
         }
+        else if (!strcmp(a, "--view")) { /* the zoomed mission view: VW:VH game pixels of city */
+            int vw = 0, vh = 0;
+            if (v != NULL) sscanf(v, "%d:%d", &vw, &vh);
+            rt_set_view(vw, vh);
+            i++;
+        }
+        else if (!strcmp(a, "--smooth")) rt_set_smooth(atoi(v)), i++;
+        else if (!strcmp(a, "--dump-sets")) g_dump_sets = 1;
         else if (!strcmp(a, "--start")) opt.start = v, i++;
         else if (!strcmp(a, "--seconds")) seconds = atof(v), i++;
         else if (!strcmp(a, "--dump")) g_dump_dir = v, host_mkdir(v), i++;

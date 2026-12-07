@@ -100,6 +100,12 @@ if(WIN32)
     mfplat mfreadwrite mfuuid)
   target_compile_definitions(syndicate64 PRIVATE _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
   set_target_properties(syndicate64 PROPERTIES OUTPUT_NAME Syndicate64)
+  # development checks of the program (scripted input inside its own process, snapshots): never in a release
+  option(SYN_DEVTEST "build the program's development checks (src/platform/win32/win32_devtest.c)" OFF)
+  if(SYN_DEVTEST)
+    target_sources(syndicate64 PRIVATE src/platform/win32/win32_devtest.c)
+    target_compile_definitions(syndicate64 PRIVATE SYN_DEVTEST)
+  endif()
   if(MSVC)
     target_compile_options(syndicate64 PRIVATE /W3 /utf-8)
     # Media Foundation (the high-resolution movies) is loaded at the first use: a Windows without it (the N
@@ -123,7 +129,7 @@ if(WIN32)
   target_compile_definitions(synd_headless PRIVATE _CRT_SECURE_NO_WARNINGS)
 elseif(APPLE)
   enable_language(OBJC)
-  set(SYN_VERSION "1.1.0")
+  set(SYN_VERSION "1.2.0")
 
   # the app icon: the badge of res/syndicate-icon.png on a tile of the macOS icon shape, at every size an .icns
   # holds (sips + iconutil)

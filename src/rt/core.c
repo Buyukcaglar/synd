@@ -679,7 +679,7 @@ static void present(void)
         const uint8_t *pix;
         host_movie(game_movie(g_frame, w, h, g_pal));
         pix = game_frame(g_frame, &w, &h);
-        host_present(pix, w, h, g_pal);
+        if (pix != NULL) host_present(pix, w, h, g_pal); /* NULL: the mission's smooth motion presents itself */
     }
 }
 

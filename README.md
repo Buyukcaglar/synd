@@ -91,13 +91,17 @@ written to, both go to `%LOCALAPPDATA%\Syndicate64` (Windows) or `~/Library/Appl
 | Full screen (on the display the window is on) | Alt+Enter, or the window menu | Ctrl+Cmd+F, the green button, or View > Full Screen |
 | CRT scanlines (off at first, remembered) | Alt+S, or the window menu | Cmd+Shift+S, or View > CRT Scanlines |
 | Widescreen missions (on at first, remembered) | Alt+W, or the window menu | Cmd+Shift+W, or View > Widescreen Missions |
+| Smooth motion (with widescreen missions; off at first, remembered) | Alt+I, or the window menu | Cmd+Shift+I, or View > Smooth Motion |
+| Zoom in a mission (remembered) | mouse wheel, or Ctrl with + and -; Ctrl+0 back | |
+| Release the captured mouse (and capture it again) | Alt+M | |
 | HD cutscenes (with a `Movies` folder; remembered) | Alt+H, or the window menu | Cmd+Shift+H, or View > HD Cutscenes |
 | About | the window menu (Alt+Space) | the app menu |
 | The game's Alt key | Alt | Option |
 | Right button | right click | right click or Ctrl+click |
 
 In full screen the pointer stays on the picture while the game has the focus (free in menus, dialogs and when
-you switch to another program).  The game pauses while a dialog is open or the window is minimized.  The
+you switch to another program).  On Windows a click in the window also captures the pointer there (the title
+bar says so) until Alt+M releases it or the window loses the focus.  The game pauses while a dialog is open or the window is minimized.  The
 window, the menus and the About box follow the system's dark or light mode.  On a Mac laptop the function keys
 need Fn unless they are set to act as standard function keys.
 
@@ -115,6 +119,24 @@ back afterwards, so the game itself runs exactly as without it (`src/game/wide.c
 anywhere in the wide view.  Known limits: what the game draws on top of the view at fixed screen positions stays
 inside the original 512-pixel part; at the edge of a map the columns beyond the game's scroll limit are shown
 but cannot be clicked.
+
+New in 1.2, on Windows: in a mission the mouse wheel, or Ctrl with + and -, zooms the city view around the
+pointer in small steps (each about 12%): from where the 400 lines of the picture fit the window, up to three
+steps closer and out until a game pixel would be smaller than a screen pixel (at most 2560x1200 game pixels of
+city, with more lines above and below as well).  Ctrl+0 goes back.  The agents' panel keeps its size, and every
+game pixel has the same size on the screen.
+
+## Smooth motion
+
+New in 1.2.  The game shows a new picture about 20 times a second, and its view scrolls in jumps of a whole tile
+(32 or 16 game pixels).  With smooth motion the window shows a picture at every refresh of the screen instead:
+the view slides evenly over the city, people and vehicles move between their places in two of the game's
+frames, and the pointer follows the mouse at once.  For each frame of the game up to four pictures are drawn
+(fewer when that takes too long), the last of them the game's own and the others in between, with the game's
+own drawing functions and its memory put back afterwards, as for the widescreen view: the game runs exactly as
+without it.  The price is a little delay: what you see is up to one frame of the game (about 50 ms) behind.
+Things that appear, vanish or jump are shown as they are.  Alt+I or "Smooth motion" in the window menu switches
+it (on the Mac: Cmd+Shift+I or View > Smooth Motion); it needs widescreen missions and is off at first.
 
 ## HD cutscenes
 
@@ -156,7 +178,7 @@ AVFoundation on the Mac, both part of the system.
 The tests play the games headless on an emulated clock (runs repeat exactly) and check pictures, files and
 sound: the launcher in several installations, the main menus of both games in every language, a mission, shooting,
 saving and loading, the intro music and length, the built-in files, that two runs end on the same frame, the
-widescreen mission view and the recognition of the HD cutscenes' frames.
+widescreen mission view, the zoom, smooth motion and the recognition of the HD cutscenes' frames.
 They need the game files in `_references/dos`.
 
 ## Layout

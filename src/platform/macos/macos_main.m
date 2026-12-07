@@ -6,7 +6,8 @@
  * - the window and its About box follow the system's dark or light appearance (AppKit does this by itself);
  * - the View menu has "Full Screen" (Ctrl+Cmd+F, native macOS full screen on the window's own display),
  *   "CRT Scanlines" (Cmd+Shift+S; off at first, remembered in Syndicate64.ini), "Widescreen Missions"
- *   (Cmd+Shift+W; on at first, remembered) and, with a Movies folder, "HD Cutscenes" (Cmd+Shift+H; on at first,
+ *   (Cmd+Shift+W; on at first, remembered), "Smooth Motion" (Cmd+Shift+I, with Widescreen Missions; off at first,
+ *   remembered) and, with a Movies folder, "HD Cutscenes" (Cmd+Shift+H; on at first,
  *   remembered); the app menu has the About box;
  * - in full screen the pointer stays on the picture while the game has the focus (free in menus, dialogs and
  *   when another app is active);
@@ -28,6 +29,7 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include <fcntl.h>
+#include <math.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -50,7 +52,7 @@
 #endif
 
 #ifndef SYN_VERSION
-#define SYN_VERSION "1.1.0"
+#define SYN_VERSION "1.2.0"
 #endif
 #define APP_CAPTION @"Syndicate Plus 64bit"
 #define APP_NAME @"Syndicate64"
@@ -72,6 +74,7 @@ static char g_ini[PATH_MAX]; /* Syndicate64.ini: next to the app, else in ~/Libr
 static void update_pause(void);
 static void update_capture(void);
 static void apply_wide(void);
+static void apply_smooth(void);
 
 /* runs `b` on the main thread in every run loop mode the app uses, a modal dialog's included (GCD's main queue
  * waits while a dialog runs; the frame updates and an error report must not) */
@@ -200,14 +203,207 @@ static void request_show(void)
         }, 0);
 }
 
+/* ---- smooth motion (rt_set_smooth): a mission comes as sets of pictures, shown over the time of a step ----
+ * As on Windows (win32_main.c): the core presents a set for every step of the game, up to HOST_SMOOTH_MAX pictures
+ * of the panel and a region of the city a little larger than the city view (rt_view_motion() in host.h).  The
+ * view shows them in turn over the time between two sets, with the city view sliding over the region by how far
+ * the game scrolled, and draws the game's pointer itself, at the mouse.  The game's steps do not come evenly
+ * (often two close together, then a longer wait), so each set is shown from one step's time after the one before,
+ * or when it comes if that is later, but never more than a step's time after it came.  There are three sets: the
+ * one shown, the one that comes next and the one the core fills; all under g_frame_lock. */
+#define SM_SETS 3
+#define SM_PANEL_W 128
+#define SM_PANEL_H 400
+#define SM_CUR_MAX (72 * 64)
+typedef struct SmSet {
+    HostMotion m;                   /* m.cursor points to `cursor` (or is NULL) */
+    int w, h, cw, ch;               /* the pictures' size; the city view's */
+    uint64_t start;                 /* when it is shown from */
+    double from_x, from_y;          /* the city view goes from (ox - from_x, oy - from_y) to (ox, oy) of the region */
+    uint32_t *pic[HOST_SMOOTH_MAX]; /* w x h each, as 0x00RRGGBB */
+    size_t cap[HOST_SMOOTH_MAX];
+    uint32_t cursor[SM_CUR_MAX];
+} SmSet;
+static int g_smooth_on;           /* the player's setting ([video] smooth) */
+static SmSet g_sms[SM_SETS];
+static int g_sm_fill = -1, g_sm_show = -1, g_sm_next = -1;
+static uint64_t g_sm_came;            /* when the last set came */
+static uint64_t g_sm_period = 50000u; /* the time between two sets (us), on average */
+
+/* with g_frame_lock held */
+static void sm_leave(void)
+{
+    g_sm_show = -1;
+    g_sm_next = -1;
+    g_sm_fill = -1;
+}
+
+/* with g_frame_lock held: how far the set shown is through its step (0..1) at `t` */
+static double sm_progress(uint64_t t)
+{
+    const SmSet *s = &g_sms[g_sm_show];
+    double u = t > s->start ? (double)(t - s->start) / (double)g_sm_period : 0.0;
+    return u > 1.0 ? 1.0 : u;
+}
+
+/* with g_frame_lock held: the next set is shown from its start (`force`: from now at the latest) */
+static void sm_advance(uint64_t now, int force)
+{
+    SmSet *n;
+    if (g_sm_next < 0 || (!force && now < g_sms[g_sm_next].start)) return;
+    n = &g_sms[g_sm_next];
+    if (force && n->start > now) n->start = now;
+    if (g_sm_show >= 0) {
+        /* the step before is not over yet: the way goes on from where the view is then */
+        const SmSet *o = &g_sms[g_sm_show];
+        double u = sm_progress(n->start);
+        if (u < 1.0 && o->cw == n->cw && o->ch == n->ch) {
+            double lo_x = n->m.ox - (n->m.region_w - n->cw), lo_y = n->m.oy - (n->m.region_h - n->ch);
+            n->from_x += (1.0 - u) * o->from_x;
+            n->from_y += (1.0 - u) * o->from_y;
+            if (n->from_x > n->m.ox) n->from_x = n->m.ox; /* no further than the region goes */
+            if (n->from_x < lo_x) n->from_x = lo_x;
+            if (n->from_y > n->m.oy) n->from_y = n->m.oy;
+            if (n->from_y < lo_y) n->from_y = lo_y;
+        }
+    }
+    g_sm_show = g_sm_next;
+    g_sm_next = -1;
+}
+
+/* with g_frame_lock held: a step is being shown, or one waits */
+static int sm_animating(uint64_t now)
+{
+    return g_sm_next >= 0 || (g_sm_show >= 0 && now < g_sms[g_sm_show].start + g_sm_period + 20000u);
+}
+
+/* host_present() with a picture of a set; 1 when the set is complete */
+static int sm_receive(const uint8_t *pixels, int w, int h, const uint32_t *palette, const HostMotion *m)
+{
+    SmSet *s;
+    int cw = 0, ch = 0, last = m->phase == m->phases - 1;
+    size_t i, n = (size_t)w * (size_t)h;
+    if (m->phase < 0 || m->phase >= HOST_SMOOTH_MAX || w <= SM_PANEL_W || h < SM_PANEL_H || w > HOST_SMOOTH_MAX_W ||
+        h > HOST_SMOOTH_MAX_H || !rt_view_layout(&cw, &ch) || cw <= 0 || ch <= 0)
+        return 0;
+    os_unfair_lock_lock(&g_frame_lock);
+    if (m->phase == 0 || g_sm_fill < 0) /* a new set: into one nobody shows or waits for */
+        for (g_sm_fill = 0; g_sm_fill == g_sm_show || g_sm_fill == g_sm_next; g_sm_fill++) {
+        }
+    s = &g_sms[g_sm_fill];
+    if (n > s->cap[m->phase]) {
+        uint32_t *b = (uint32_t *)realloc(s->pic[m->phase], n * sizeof *b);
+        if (b == NULL) {
+            os_unfair_lock_unlock(&g_frame_lock);
+            return 0;
+        }
+        s->pic[m->phase] = b;
+        s->cap[m->phase] = n;
+    }
+    for (i = 0; i < n; i++) s->pic[m->phase][i] = palette[pixels[i]];
+    if (last) {
+        uint64_t now = host_time_us(), start = now;
+        s->m = *m;
+        s->m.cursor = NULL;
+        if (m->cursor != NULL && m->cursor_w > 0 && m->cursor_h > 0 && m->cursor_w * m->cursor_h <= SM_CUR_MAX) {
+            memcpy(s->cursor, m->cursor, (size_t)m->cursor_w * (size_t)m->cursor_h * sizeof *s->cursor);
+            s->m.cursor = s->cursor;
+        }
+        s->w = w;
+        s->h = h;
+        s->cw = cw;
+        s->ch = ch;
+        s->from_x = m->move_x;
+        s->from_y = m->move_y;
+        if (g_sm_show >= 0 && now - g_sm_came < 250000u) g_sm_period = (g_sm_period * 7u + (now - g_sm_came)) / 8u;
+        g_sm_came = now;
+        sm_advance(now, 1); /* one waits already: it is shown now, this one after it */
+        if (g_sm_show >= 0 && g_sms[g_sm_show].cw == cw && g_sms[g_sm_show].ch == ch) {
+            uint64_t even = g_sms[g_sm_show].start + g_sm_period;
+            if (even > start) start = even < now + g_sm_period ? even : now + g_sm_period;
+        }
+        s->start = start;
+        g_sm_next = g_sm_fill;
+        g_sm_fill = -1;
+        if (g_sm_show < 0) sm_advance(now, 1);
+    }
+    os_unfair_lock_unlock(&g_frame_lock);
+    return last;
+}
+
+/* the main thread, with g_frame_lock held: the picture of the set shown now (the panel and the city view, at the
+ * nearest whole pixel of its way; malloc'd, *w x *h) and its pointer (copied to `cur`), or NULL when there is none */
+static uint32_t *sm_frame(uint64_t now, int *w, int *h, uint32_t *cur, HostMotion *cm)
+{
+    const SmSet *s;
+    const uint32_t *pic;
+    uint32_t *out;
+    double u;
+    int phase, fw, fh, gx, gy, y;
+    sm_advance(now, 0);
+    if (g_sm_show < 0) return NULL;
+    s = &g_sms[g_sm_show];
+    u = sm_progress(now);
+    phase = (int)(u * s->m.phases);
+    if (phase > s->m.phases - 1) phase = s->m.phases - 1;
+    pic = s->pic[phase];
+    fw = SM_PANEL_W + s->cw;
+    fh = s->ch > SM_PANEL_H ? s->ch : SM_PANEL_H;
+    gx = (int)floor(s->m.ox - (1.0 - u) * s->from_x + 0.5);
+    gy = (int)floor(s->m.oy - (1.0 - u) * s->from_y + 0.5);
+    if (gx > s->m.region_w - s->cw) gx = s->m.region_w - s->cw;
+    if (gy > s->m.region_h - s->ch) gy = s->m.region_h - s->ch;
+    if (gx < 0) gx = 0;
+    if (gy < 0) gy = 0;
+    out = (uint32_t *)calloc((size_t)fw * (size_t)fh, 4u);
+    if (out == NULL) return NULL;
+    for (y = 0; y < SM_PANEL_H; y++) /* the panel as the step ends: it does not move */
+        memcpy(out + (size_t)y * (size_t)fw, s->pic[s->m.phases - 1] + (size_t)y * (size_t)s->w, SM_PANEL_W * 4u);
+    for (y = 0; y < s->ch; y++)
+        memcpy(out + (size_t)y * (size_t)fw + SM_PANEL_W, pic + (size_t)(gy + y) * (size_t)s->w + SM_PANEL_W + gx,
+               (size_t)s->cw * 4u);
+    *cm = s->m;
+    cm->cursor = NULL;
+    if (s->m.cursor != NULL) {
+        memcpy(cur, s->m.cursor, (size_t)s->m.cursor_w * (size_t)s->m.cursor_h * sizeof *cur);
+        cm->cursor = cur;
+    }
+    *w = fw;
+    *h = fh;
+    return out;
+}
+
+/* the pointer of `m` into the picture `pix` (w x h) with its hot spot at x, y (picture pixels) */
+static void sm_draw_cursor(uint32_t *pix, int w, int h, const HostMotion *m, int x, int y)
+{
+    int cx, cy;
+    if (m->cursor == NULL) return;
+    x -= m->hot_x;
+    y -= m->hot_y;
+    for (cy = 0; cy < m->cursor_h; cy++) {
+        if (y + cy < 0 || y + cy >= h) continue;
+        for (cx = 0; cx < m->cursor_w; cx++) {
+            uint32_t c = m->cursor[cy * m->cursor_w + cx];
+            if ((c >> 24) == 0u || x + cx < 0 || x + cx >= w) continue;
+            pix[(size_t)(y + cy) * (size_t)w + (size_t)(x + cx)] = c & 0xFFFFFFu;
+        }
+    }
+}
+
 void host_present(const uint8_t *pixels, int w, int h, const uint32_t *palette)
 {
     int i;
+    HostMotion m;
+    if (rt_view_motion(&m)) {
+        if (sm_receive(pixels, w, h, palette, &m)) request_show();
+        return;
+    }
     if (w <= 0 || h <= 0 || w > FRAME_MAX_W || h > FRAME_MAX_H) return;
     os_unfair_lock_lock(&g_frame_lock);
     for (i = 0; i < w * h; i++) g_frame[i] = palette[pixels[i]];
     g_fw = w;
     g_fh = h;
+    sm_leave();
     os_unfair_lock_unlock(&g_frame_lock);
     request_show();
 }
@@ -681,7 +877,27 @@ static void update_capture(void)
     [self.layer addSublayer:_picture];
     img = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
     _blank = [[NSCursor alloc] initWithImage:img hotSpot:NSZeroPoint];
+    {
+        /* smooth motion: a new picture at every refresh of the screen while a step is being shown */
+        NSTimer *t = [NSTimer timerWithTimeInterval:1.0 / 120.0
+                                             target:self
+                                           selector:@selector(smoothTick:)
+                                           userInfo:nil
+                                            repeats:YES];
+        t.tolerance = 0.001;
+        [NSRunLoop.mainRunLoop addTimer:t forMode:NSRunLoopCommonModes];
+    }
     return self;
+}
+
+- (void)smoothTick:(NSTimer *)t
+{
+    int animate;
+    (void)t;
+    os_unfair_lock_lock(&g_frame_lock);
+    animate = sm_animating(host_time_us());
+    os_unfair_lock_unlock(&g_frame_lock);
+    if (animate && !g_minimized) [self showFrame];
 }
 
 - (BOOL)isFlipped
@@ -819,13 +1035,20 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
     char path[1100];
     uint32_t *src;
     CGImageRef img = NULL;
+    static uint32_t cur[SM_CUR_MAX];
+    HostMotion cm;
+    int smooth;
     [self checkGameMouse];
     os_unfair_lock_lock(&g_frame_lock);
-    fw = g_fw;
-    fh = g_fh;
-    src = fw > 0 ? (uint32_t *)malloc((size_t)fw * (size_t)fh * 4u) : NULL;
-    if (src != NULL) memcpy(src, g_frame, (size_t)fw * (size_t)fh * 4u);
-    if (g_hd_on && g_movie_dir[0] && g_mv_on && fw == MV_W && fh == MV_H) {
+    src = sm_frame(t0, &fw, &fh, cur, &cm);
+    smooth = src != NULL;
+    if (!smooth) {
+        fw = g_fw;
+        fh = g_fh;
+        src = fw > 0 ? (uint32_t *)malloc((size_t)fw * (size_t)fh * 4u) : NULL;
+        if (src != NULL) memcpy(src, g_frame, (size_t)fw * (size_t)fh * 4u);
+    }
+    if (!smooth && g_hd_on && g_movie_dir[0] && g_mv_on && fw == MV_W && fh == MV_H) {
         mv = 1;
         memcpy(path, g_mv_path, sizeof path);
         fade = g_mv_fade;
@@ -850,6 +1073,13 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
         }
     }
     r = [self pictureRect];
+    if (smooth && r.size.width > 1 && r.size.height > 1) {
+        /* the game's pointer, at the mouse */
+        NSPoint p = g_captured ? g_cap_pos : clamp_to_picture([self convertPoint:[self.window mouseLocationOutsideOfEventStream]
+                                                                       fromView:nil]);
+        sm_draw_cursor(src, fw, fh, &cm, (int)floor((p.x - r.origin.x) * fw / r.size.width),
+                       (int)floor((p.y - r.origin.y) * fh / r.size.height));
+    }
     px = [self convertRectToBacking:r];
     dw = (int)(px.size.width + 0.5);
     dh = (int)(fabs(px.size.height) + 0.5);
@@ -889,6 +1119,7 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
     [super setFrameSize:size];
     [self.window invalidateCursorRectsForView:self];
     apply_wide();
+    apply_smooth(); /* the screen's refresh rate may have changed with it */
     [self showFrame];
 }
 
@@ -957,6 +1188,7 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
         g_cap_pos.y += e.deltaY;
         g_cap_pos = clamp_to_picture(g_cap_pos);
         send_pos(g_cap_pos);
+        if (g_sm_show >= 0) request_show();
         return;
     }
     if (!g_game_mouse) {
@@ -968,6 +1200,7 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
         /* as on Windows: the game follows the pointer over the view, and while a button is held */
         if (NSPointInRect(p, self.bounds) || g_buttons) send_pos(p);
     }
+    if (g_sm_show >= 0) request_show(); /* smooth motion: the view draws the game's pointer */
 }
 
 - (void)buttons:(int)b event:(NSEvent *)e
@@ -1077,6 +1310,22 @@ static void apply_wide(void)
         rt_set_wide(0, 0);
     else
         rt_set_wide((int)(s.width + 0.5), (int)(s.height + 0.5));
+}
+
+/* smooth motion, with the widescreen mission view: about one picture for each refresh of the screen during a step
+ * of 50 ms */
+static void apply_smooth(void)
+{
+    NSInteger hz = 60;
+    int n;
+    if (@available(macOS 12.0, *)) {
+        NSScreen *sc = g_window != nil && g_window.screen != nil ? g_window.screen : NSScreen.mainScreen;
+        if (sc != nil && sc.maximumFramesPerSecond > 1) hz = sc.maximumFramesPerSecond;
+    }
+    n = (int)((hz + 19) / 20);
+    if (n < 2) n = 2;
+    if (n > HOST_SMOOTH_MAX) n = HOST_SMOOTH_MAX;
+    rt_set_smooth(g_smooth_on && g_wide_on ? n : 0);
 }
 
 /* ==== the About box ====================================================================================== */
@@ -1222,7 +1471,17 @@ static void about(void)
     (void)sender;
     g_wide_on = !g_wide_on;
     apply_wide();
+    apply_smooth();
     ini_set("video", "widescreen", g_wide_on ? "1" : "0");
+    [g_view showFrame];
+}
+
+- (void)toggleSmooth:(id)sender
+{
+    (void)sender;
+    g_smooth_on = !g_smooth_on;
+    apply_smooth();
+    ini_set("video", "smooth", g_smooth_on ? "1" : "0");
     [g_view showFrame];
 }
 
@@ -1241,6 +1500,10 @@ static void about(void)
     if (item.action == @selector(toggleCrt:)) item.state = g_crt_on ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(toggleWide:)) item.state = g_wide_on ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(toggleHd:)) item.state = g_hd_on ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(toggleSmooth:)) {
+        item.state = g_smooth_on ? NSControlStateValueOn : NSControlStateValueOff;
+        return g_wide_on; /* only with the widescreen mission view */
+    }
     return YES;
 }
 
@@ -1397,6 +1660,7 @@ static void build_menus(AppDelegate *d)
     [view addItem:item(@"Full Screen", @selector(toggleFull:), @"f", cmd | NSEventModifierFlagControl, d)];
     [view addItem:item(@"CRT Scanlines", @selector(toggleCrt:), @"s", cmd | NSEventModifierFlagShift, d)];
     [view addItem:item(@"Widescreen Missions", @selector(toggleWide:), @"w", cmd | NSEventModifierFlagShift, d)];
+    [view addItem:item(@"Smooth Motion", @selector(toggleSmooth:), @"i", cmd | NSEventModifierFlagShift, d)];
     if (g_movie_dir[0]) /* only with a Movies folder */
         [view addItem:item(@"HD Cutscenes", @selector(toggleHd:), @"h", cmd | NSEventModifierFlagShift, d)];
     m = [[NSMenuItem alloc] init];
@@ -1591,6 +1855,7 @@ static void start_game_thread(void)
     if (user == nil) user = save_dir();
     g_crt_on = ini_get("video", "crt", v, sizeof v) && atoi(v) != 0;
     g_wide_on = !ini_get("video", "widescreen", v, sizeof v) || atoi(v) != 0;
+    g_smooth_on = ini_get("video", "smooth", v, sizeof v) && atoi(v) != 0;
     if (g_movie_dir[0]) {
         g_opt.movie_dir = g_movie_dir;
         g_hd_on = !ini_get("video", "hdmovies", v, sizeof v) || atoi(v) != 0;
@@ -1633,6 +1898,7 @@ static void start_game_thread(void)
     g_window.contentView = g_view;
     [g_window makeFirstResponder:g_view];
     apply_wide();
+    apply_smooth();
     [g_window center];
     [g_window makeKeyAndOrderFront:nil];
     [g_view performSelector:@selector(idleHide) withObject:nil afterDelay:2.0]; /* the launcher has no pointer */

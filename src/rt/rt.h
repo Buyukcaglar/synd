@@ -58,14 +58,16 @@ void rt_register_reloc_module(const RtModuleDef *def);
 void game_file_opened(const char *host_path);
 const HostMovie *game_movie(const uint8_t *pixels, int w, int h, const uint32_t *palette);
 /* ... and may present another picture in place of the screen's (the widescreen mission view, src/game/wide.c):
- * returns `pixels` or its own picture, with its size in *w and *h */
+ * returns `pixels` or its own picture, with its size in *w and *h; NULL when it presents the mission itself (smooth
+ * motion: sets of pictures, from the game thread) */
 const uint8_t *game_frame(const uint8_t *pixels, int *w, int *h);
 /* the recompiled program that runs now (NULL: none) and the end of its image in the guest memory */
 const RtModuleDef *rt_current_module(void);
 uint32_t rt_image_top(void);
-/* devices.c: NULL, or the game layer's own mapping of the pointer onto the game's x coordinate: called with
- * the position as a fraction of the picture (0..65535) and the x the mouse driver would report */
-extern int (*rt_mouse_map_x)(int fx, int x);
+/* devices.c: NULL, or the game layer's own mapping of the pointer onto the game's coordinates: called with
+ * the position as a fraction of the picture (0..65535 each way) and the x and y the mouse driver would report,
+ * which it may change */
+extern void (*rt_mouse_map)(int fx, int fy, int *x, int *y);
 RT_NORETURN void rt_exit_process(int code);
 extern int rt_exit_code;
 
@@ -114,6 +116,8 @@ uint8_t vga_port_in(uint16_t port);
 void vga_port_out(uint16_t port, uint8_t v);
 /* render the current screen as indices + palette; returns 0 when nothing is visible (text mode) */
 int vga_render(uint8_t *pixels, int *w, int *h, uint32_t *palette);
+/* the 256 colours of the DAC, as vga_render() gives them */
+void vga_palette(uint32_t palette[256]);
 /* the palette index vga_render() gives each of the 16 colours of a planar mode */
 void vga_colour_indices(uint8_t idx[16]);
 extern int vga_retrace_reads;

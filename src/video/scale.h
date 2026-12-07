@@ -25,6 +25,8 @@ void scale_destroy(Scaler *s);
 /* `src` (row stride `sstride` pixels) must stay valid until the last scale_run.  `fade`: 256 as it is, less
  * darkens the output by fade/256.  Returns 0 when out of memory. */
 int scale_prepare(Scaler *s, const uint32_t *src, int sw, int sh, int sstride, int dw, int dh, int fade);
+/* the same for a pixel-art picture (the game's): sharp at any size, see axis_make_area() in scale.c */
+int scale_prepare_pixels(Scaler *s, const uint32_t *src, int sw, int sh, int sstride, int dw, int dh);
 int scale_passes(const Scaler *s);
 int scale_pass_rows(const Scaler *s, int pass);
 /* rows y0 <= y < y1 of a pass; `dst` is the whole output picture (row stride `dstride` pixels) */
