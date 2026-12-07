@@ -9,8 +9,13 @@
  *   (Cmd+Shift+W; on at first, remembered), "Smooth Motion" (Cmd+Shift+I, with Widescreen Missions; off at first,
  *   remembered) and, with a Movies folder, "HD Cutscenes" (Cmd+Shift+H; on at first,
  *   remembered); the app menu has the About box;
+ * - in a mission the mouse wheel (two fingers on a trackpad, or a pinch) and Control or Command with + and -
+ *   zoom the city view in steps of 2^(1/6), 0 as the view fits, up to three closer and out until a game pixel
+ *   would be smaller than a screen pixel; Control or Command with 0 goes back (also in the View menu); the panel
+ *   keeps its size, and the picture is scaled so that every game pixel has the same size (scale.c);
  * - in full screen the pointer stays on the picture while the game has the focus (free in menus, dialogs and
- *   when another app is active);
+ *   when another app is active); in a window a click in the picture captures it the same way (the title bar
+ *   says so) until Cmd+Shift+M ("Capture Mouse" in the View menu) releases it or the window loses the focus;
  * - Option is the game's Alt; Cmd shortcuts belong to the app and no key of a shortcut reaches the game;
  * - Ctrl+click is the right button, as on every Mac.
  *
@@ -75,6 +80,8 @@ static void update_pause(void);
 static void update_capture(void);
 static void apply_wide(void);
 static void apply_smooth(void);
+static void set_zoom(int level);
+static void set_click_capture(int on);
 
 /* runs `b` on the main thread in every run loop mode the app uses, a modal dialog's included (GCD's main queue
  * waits while a dialog runs; the frame updates and an error report must not) */
@@ -179,11 +186,18 @@ static void ini_set(const char *section, const char *key, const char *value)
 }
 
 /* ==== the picture ======================================================================================= */
-#define FRAME_MAX_W HOST_WIDE_MAX_W /* the widescreen mission view; everything else is at most 640 */
-#define FRAME_MAX_H 480
+#define FRAME_MAX_W HOST_VIEW_MAX_W /* the mission view; everything else is at most 640 x 480 */
+#define FRAME_MAX_H HOST_VIEW_MAX_H
+#define PANEL_W 128 /* the mission view: the agents' panel, 128 x 400, then the city */
+#define PANEL_H 400
 static os_unfair_lock g_frame_lock = OS_UNFAIR_LOCK_INIT;
 static uint32_t g_frame[FRAME_MAX_W * FRAME_MAX_H];
 static int g_fw, g_fh;
+static int g_fcw, g_fch; /* the mission view: the size of its city part (rt_view_layout); 0 for other pictures */
+static int g_zoom;       /* the mission view's zoom: steps of 2^(1/6) from 0, which fits the 400 lines to the view
+                          * ([video] zoom) */
+#define ZOOM_STEPS 6     /* steps to twice the size */
+#define ZOOM_MAX 3       /* closest: 2^(3/6), 1.41 times */
 static atomic_int g_present_pending;
 
 @interface SynView : NSView
@@ -203,17 +217,127 @@ static void request_show(void)
         }, 0);
 }
 
+/* ---- where the picture goes in the view, in the pixels of the screen (as win32_main.c's view_of) ----
+ * A 4:3 picture: the largest rectangle of its shape, centred.  The mission view: the panel at the scale that
+ * fits its 400 lines (or 640 columns) to the view, the city beside it at the zoom's scale, the two centred
+ * together. */
+typedef struct PxRect {
+    int l, t, r, b;
+} PxRect;
+typedef struct View {
+    int split;          /* the mission view: `panel` and `city` are drawn apart */
+    PxRect pic;         /* the whole picture (with split, the box around both parts) */
+    PxRect panel, city;
+    int cw, ch;         /* with split: the city's size in the picture */
+} View;
+
+/* the view's size in screen pixels and how many of them a point is (the main thread) */
+static void view_pixels(int *cw, int *ch, double *bs)
+{
+    NSRect b, px;
+    *cw = *ch = 0;
+    *bs = 1.0;
+    if (g_view == nil) return;
+    b = g_view.bounds;
+    px = [g_view convertRectToBacking:b];
+    *cw = (int)(fabs(px.size.width) + 0.5);
+    *ch = (int)(fabs(px.size.height) + 0.5);
+    if (b.size.width > 0 && px.size.width > 0) *bs = fabs(px.size.width) / b.size.width;
+}
+
+/* the panel's scale: the 640 x 400 picture of a mission fitted to the view */
+static double fit_scale(int cw, int ch)
+{
+    double a = ch / 400.0, b = cw / 640.0;
+    return a < b ? a : b;
+}
+
+/* the city's scale at a zoom level: the panel's (f) times 2^(level / ZOOM_STEPS) */
+static double zoom_scale(double f, int level)
+{
+    return level == 0 ? f : f * pow(2.0, (double)level / ZOOM_STEPS);
+}
+
+static View view_of(int fw, int fh, int ccw, int cch)
+{
+    View v;
+    int cw, ch;
+    double bs;
+    memset(&v, 0, sizeof v);
+    view_pixels(&cw, &ch, &bs);
+    if (ccw <= 0 || cch <= 0 || fw != PANEL_W + ccw) {
+        int w, hh, aw = 4, ah = 3;
+        if (fh == 400 && fw >= 640) { /* rt_set_wide()'s picture, w:400 (not used here) */
+            aw = fw;
+            ah = fh;
+        }
+        if ((long long)cw * ah >= (long long)ch * aw) {
+            hh = ch;
+            w = (int)((long long)ch * aw / ah);
+        } else {
+            w = cw;
+            hh = (int)((long long)cw * ah / aw);
+        }
+        v.pic.l = (cw - w) / 2;
+        v.pic.t = (ch - hh) / 2;
+        v.pic.r = v.pic.l + w;
+        v.pic.b = v.pic.t + hh;
+        v.panel = v.pic;
+        return v;
+    }
+    {
+        double f = fit_scale(cw, ch), z = zoom_scale(f, g_zoom);
+        int pw = (int)(PANEL_W * f + 0.5), ph = (int)(PANEL_H * f + 0.5);
+        int cwp = (int)(ccw * z + 0.5), chp = (int)(cch * z + 0.5), left = (cw - pw - cwp) / 2;
+        if (left < 0) left = 0;
+        v.split = 1;
+        v.cw = ccw;
+        v.ch = cch;
+        v.panel.l = left;
+        v.panel.t = (ch - ph) / 2;
+        v.panel.r = left + pw;
+        v.panel.b = v.panel.t + ph;
+        v.city.l = left + pw;
+        v.city.t = (ch - chp) / 2;
+        v.city.r = v.city.l + cwp;
+        v.city.b = v.city.t + chp;
+        v.pic.l = v.panel.l;
+        v.pic.r = v.city.r;
+        v.pic.t = v.panel.t < v.city.t ? v.panel.t : v.city.t;
+        v.pic.b = v.panel.b > v.city.b ? v.panel.b : v.city.b;
+    }
+    return v;
+}
+
+/* not with g_frame_lock held */
+static View current_view(void)
+{
+    int fw, fh, cw, ch;
+    os_unfair_lock_lock(&g_frame_lock);
+    fw = g_fw;
+    fh = g_fh;
+    cw = g_fcw;
+    ch = g_fch;
+    os_unfair_lock_unlock(&g_frame_lock);
+    return view_of(fw, fh, cw, ch);
+}
+
+/* a rectangle of screen pixels in the view's points */
+static NSRect px_rect(PxRect r, double bs)
+{
+    return NSMakeRect(r.l / bs, r.t / bs, (r.r - r.l) / bs, (r.b - r.t) / bs);
+}
+
 /* ---- smooth motion (rt_set_smooth): a mission comes as sets of pictures, shown over the time of a step ----
  * As on Windows (win32_main.c): the core presents a set for every step of the game, up to HOST_SMOOTH_MAX pictures
  * of the panel and a region of the city a little larger than the city view (rt_view_motion() in host.h).  The
  * view shows them in turn over the time between two sets, with the city view sliding over the region by how far
  * the game scrolled, and draws the game's pointer itself, at the mouse.  The game's steps do not come evenly
  * (often two close together, then a longer wait), so each set is shown from one step's time after the one before,
- * or when it comes if that is later, but never more than a step's time after it came.  There are three sets: the
- * one shown, the one that comes next and the one the core fills; all under g_frame_lock. */
-#define SM_SETS 3
-#define SM_PANEL_W 128
-#define SM_PANEL_H 400
+ * or when it comes if that is later, but never more than a step's time after it came.  There are four sets: the
+ * one shown, the one that comes next, the one the core fills and the one the view may still be reading; the
+ * indices and times are under g_frame_lock. */
+#define SM_SETS 4
 #define SM_CUR_MAX (72 * 64)
 typedef struct SmSet {
     HostMotion m;                   /* m.cursor points to `cursor` (or is NULL) */
@@ -227,6 +351,7 @@ typedef struct SmSet {
 static int g_smooth_on;           /* the player's setting ([video] smooth) */
 static SmSet g_sms[SM_SETS];
 static int g_sm_fill = -1, g_sm_show = -1, g_sm_next = -1;
+static int g_sm_busy = -1;            /* the set the view reads */
 static uint64_t g_sm_came;            /* when the last set came */
 static uint64_t g_sm_period = 50000u; /* the time between two sets (us), on average */
 
@@ -283,12 +408,12 @@ static int sm_receive(const uint8_t *pixels, int w, int h, const uint32_t *palet
     SmSet *s;
     int cw = 0, ch = 0, last = m->phase == m->phases - 1;
     size_t i, n = (size_t)w * (size_t)h;
-    if (m->phase < 0 || m->phase >= HOST_SMOOTH_MAX || w <= SM_PANEL_W || h < SM_PANEL_H || w > HOST_SMOOTH_MAX_W ||
+    if (m->phase < 0 || m->phase >= HOST_SMOOTH_MAX || w <= PANEL_W || h < PANEL_H || w > HOST_SMOOTH_MAX_W ||
         h > HOST_SMOOTH_MAX_H || !rt_view_layout(&cw, &ch) || cw <= 0 || ch <= 0)
         return 0;
     os_unfair_lock_lock(&g_frame_lock);
-    if (m->phase == 0 || g_sm_fill < 0) /* a new set: into one nobody shows or waits for */
-        for (g_sm_fill = 0; g_sm_fill == g_sm_show || g_sm_fill == g_sm_next; g_sm_fill++) {
+    if (m->phase == 0 || g_sm_fill < 0) /* a new set: into one nobody reads or waits for */
+        for (g_sm_fill = 0; g_sm_fill == g_sm_show || g_sm_fill == g_sm_next || g_sm_fill == g_sm_busy; g_sm_fill++) {
         }
     s = &g_sms[g_sm_fill];
     if (n > s->cap[m->phase]) {
@@ -326,84 +451,33 @@ static int sm_receive(const uint8_t *pixels, int w, int h, const uint32_t *palet
         g_sm_next = g_sm_fill;
         g_sm_fill = -1;
         if (g_sm_show < 0) sm_advance(now, 1);
+        /* laid out and the pointer mapped as the picture a window shows: the panel and the city view */
+        g_fw = PANEL_W + cw;
+        g_fh = ch > PANEL_H ? ch : PANEL_H;
+        g_fcw = cw;
+        g_fch = ch;
     }
     os_unfair_lock_unlock(&g_frame_lock);
     return last;
 }
 
-/* the main thread, with g_frame_lock held: the picture of the set shown now (the panel and the city view, at the
- * nearest whole pixel of its way; malloc'd, *w x *h) and its pointer (copied to `cur`), or NULL when there is none */
-static uint32_t *sm_frame(uint64_t now, int *w, int *h, uint32_t *cur, HostMotion *cm)
-{
-    const SmSet *s;
-    const uint32_t *pic;
-    uint32_t *out;
-    double u;
-    int phase, fw, fh, gx, gy, y;
-    sm_advance(now, 0);
-    if (g_sm_show < 0) return NULL;
-    s = &g_sms[g_sm_show];
-    u = sm_progress(now);
-    phase = (int)(u * s->m.phases);
-    if (phase > s->m.phases - 1) phase = s->m.phases - 1;
-    pic = s->pic[phase];
-    fw = SM_PANEL_W + s->cw;
-    fh = s->ch > SM_PANEL_H ? s->ch : SM_PANEL_H;
-    gx = (int)floor(s->m.ox - (1.0 - u) * s->from_x + 0.5);
-    gy = (int)floor(s->m.oy - (1.0 - u) * s->from_y + 0.5);
-    if (gx > s->m.region_w - s->cw) gx = s->m.region_w - s->cw;
-    if (gy > s->m.region_h - s->ch) gy = s->m.region_h - s->ch;
-    if (gx < 0) gx = 0;
-    if (gy < 0) gy = 0;
-    out = (uint32_t *)calloc((size_t)fw * (size_t)fh, 4u);
-    if (out == NULL) return NULL;
-    for (y = 0; y < SM_PANEL_H; y++) /* the panel as the step ends: it does not move */
-        memcpy(out + (size_t)y * (size_t)fw, s->pic[s->m.phases - 1] + (size_t)y * (size_t)s->w, SM_PANEL_W * 4u);
-    for (y = 0; y < s->ch; y++)
-        memcpy(out + (size_t)y * (size_t)fw + SM_PANEL_W, pic + (size_t)(gy + y) * (size_t)s->w + SM_PANEL_W + gx,
-               (size_t)s->cw * 4u);
-    *cm = s->m;
-    cm->cursor = NULL;
-    if (s->m.cursor != NULL) {
-        memcpy(cur, s->m.cursor, (size_t)s->m.cursor_w * (size_t)s->m.cursor_h * sizeof *cur);
-        cm->cursor = cur;
-    }
-    *w = fw;
-    *h = fh;
-    return out;
-}
-
-/* the pointer of `m` into the picture `pix` (w x h) with its hot spot at x, y (picture pixels) */
-static void sm_draw_cursor(uint32_t *pix, int w, int h, const HostMotion *m, int x, int y)
-{
-    int cx, cy;
-    if (m->cursor == NULL) return;
-    x -= m->hot_x;
-    y -= m->hot_y;
-    for (cy = 0; cy < m->cursor_h; cy++) {
-        if (y + cy < 0 || y + cy >= h) continue;
-        for (cx = 0; cx < m->cursor_w; cx++) {
-            uint32_t c = m->cursor[cy * m->cursor_w + cx];
-            if ((c >> 24) == 0u || x + cx < 0 || x + cx >= w) continue;
-            pix[(size_t)(y + cy) * (size_t)w + (size_t)(x + cx)] = c & 0xFFFFFFu;
-        }
-    }
-}
-
 void host_present(const uint8_t *pixels, int w, int h, const uint32_t *palette)
 {
-    int i;
+    int i, cw = 0, ch = 0;
     HostMotion m;
-    if (rt_view_motion(&m)) {
+    if (rt_view_motion(&m)) { /* smooth motion: a picture of a set */
         if (sm_receive(pixels, w, h, palette, &m)) request_show();
         return;
     }
+    if (!rt_view_layout(&cw, &ch) || cw <= 0 || ch <= 0 || w != PANEL_W + cw) cw = ch = 0;
     if (w <= 0 || h <= 0 || w > FRAME_MAX_W || h > FRAME_MAX_H) return;
     os_unfair_lock_lock(&g_frame_lock);
+    sm_leave(); /* the picture is this one again */
     for (i = 0; i < w * h; i++) g_frame[i] = palette[pixels[i]];
     g_fw = w;
     g_fh = h;
-    sm_leave();
+    g_fcw = cw;
+    g_fch = ch;
     os_unfair_lock_unlock(&g_frame_lock);
     request_show();
 }
@@ -429,7 +503,6 @@ static int g_sc_w, g_sc_h, g_sc_fade;
 static char g_sc_path[1100];
 static uint32_t g_mv_game[MV_W * MV_H];
 static uint8_t g_mv_mask[MV_W * MV_H];
-#define SCALE_CHUNK_ROWS 48
 
 void host_movie(const HostMovie *m)
 {
@@ -457,17 +530,56 @@ static void movie_notify(void)
 
 /* ---- the CRT scanline filter (src/video/crt.c), off unless chosen in the View menu ---- */
 static int g_crt_on;
-static CrtFilter *g_crt;
 #define CRT_CHUNK_ROWS 32
+
+/* ---- the pictures the layers show ----
+ * A picture is drawn at the size it has on the screen, so its buffers are large and many (one for every refresh
+ * with smooth motion): the ones an image gives back are kept for the next. */
+#define POOL_N 12
+static os_unfair_lock g_pool_lock = OS_UNFAIR_LOCK_INIT;
+static struct {
+    uint32_t *p;
+    size_t n; /* pixels */
+} g_pool[POOL_N];
+static unsigned g_pool_at;
+
+/* room for `n` pixels (malloc'd) */
+static uint32_t *pix_alloc(size_t n)
+{
+    uint32_t *p = NULL;
+    int i;
+    os_unfair_lock_lock(&g_pool_lock);
+    for (i = 0; i < POOL_N; i++)
+        if (g_pool[i].p != NULL && g_pool[i].n >= n && g_pool[i].n <= n + n / 4) {
+            p = g_pool[i].p;
+            g_pool[i].p = NULL;
+            break;
+        }
+    os_unfair_lock_unlock(&g_pool_lock);
+    return p != NULL ? p : (uint32_t *)malloc((n > 0 ? n : 1) * sizeof *p);
+}
+
+/* gives back room for `n` pixels */
+static void pix_free(uint32_t *p, size_t n)
+{
+    uint32_t *old;
+    if (p == NULL) return;
+    os_unfair_lock_lock(&g_pool_lock);
+    old = g_pool[g_pool_at % POOL_N].p;
+    g_pool[g_pool_at % POOL_N].p = p;
+    g_pool[g_pool_at % POOL_N].n = n;
+    g_pool_at++;
+    os_unfair_lock_unlock(&g_pool_lock);
+    free(old);
+}
 
 static void release_pixels(void *info, const void *data, size_t size)
 {
     (void)info;
-    (void)size;
-    free((void *)data);
+    pix_free((uint32_t *)data, size / 4u);
 }
 
-/* an image of `w` x `h` pixels 0x00RRGGBB that takes over `pixels` (malloc'd) */
+/* an image of `w` x `h` pixels 0x00RRGGBB that takes over `pixels` (from pix_alloc or malloc) */
 static CGImageRef make_image(uint32_t *pixels, int w, int h)
 {
     static CGColorSpaceRef cs;
@@ -480,6 +592,143 @@ static CGImageRef make_image(uint32_t *pixels, int w, int h)
                         kCGRenderingIntentDefault);
     CGDataProviderRelease(dp);
     return img;
+}
+
+#define SCALE_CHUNK_ROWS 48
+
+/* `src` (sw x sh, row stride `stride`) at dw x dh, sharp at any size (scale_prepare_pixels: every game pixel the
+ * same size, only the boundary pixels mixed), over all cores; `sc` keeps its weights from frame to frame.  A new
+ * image, or NULL */
+static CGImageRef scaled_image(Scaler **sc, const uint32_t *src, int stride, int sw, int sh, int dw, int dh)
+{
+    uint32_t *out;
+    int pass;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return NULL;
+    if (*sc == NULL && (*sc = scale_create()) == NULL) return NULL;
+    out = pix_alloc((size_t)dw * (size_t)dh);
+    if (out == NULL) return NULL;
+    if (!scale_prepare_pixels(*sc, src, sw, sh, stride, dw, dh)) {
+        pix_free(out, (size_t)dw * (size_t)dh);
+        return NULL;
+    }
+    for (pass = 0; pass < scale_passes(*sc); pass++) {
+        int rows = scale_pass_rows(*sc, pass);
+        Scaler *s = *sc;
+        dispatch_apply((size_t)(rows + SCALE_CHUNK_ROWS - 1) / SCALE_CHUNK_ROWS, DISPATCH_APPLY_AUTO, ^(size_t i) {
+          int y0 = (int)i * SCALE_CHUNK_ROWS, y1 = y0 + SCALE_CHUNK_ROWS < rows ? y0 + SCALE_CHUNK_ROWS : rows;
+          scale_run(s, pass, y0, y1, out, dw);
+        });
+    }
+    return make_image(out, dw, dh);
+}
+
+/* `src` (sw x sh, row stride sw) through the CRT filter at dw x dh, over all cores (about 35 ms a full-screen
+ * frame on one).  A new image, or NULL */
+static CGImageRef crt_image(CrtFilter **f, const uint32_t *src, int sw, int sh, int dw, int dh)
+{
+    uint32_t *dst;
+    size_t chunks = (size_t)(dh + CRT_CHUNK_ROWS - 1) / CRT_CHUNK_ROWS;
+    CrtFilter *crt;
+    if (dw <= 0 || dh <= 0) return NULL;
+    if (*f == NULL && (*f = crt_create()) == NULL) return NULL;
+    crt = *f;
+    if (!crt_prepare(crt, src, sw, sh, dw, dh) || (dst = pix_alloc((size_t)dw * (size_t)dh)) == NULL) return NULL;
+    dispatch_apply(chunks, DISPATCH_APPLY_AUTO, ^(size_t i) {
+      int y0 = (int)i * CRT_CHUNK_ROWS, y1 = y0 + CRT_CHUNK_ROWS < dh ? y0 + CRT_CHUNK_ROWS : dh;
+      crt_render_rows(crt, dst + (size_t)y0 * (size_t)dw, dw, y0, y1);
+    });
+    return make_image(dst, dw, dh);
+}
+
+/* a part of the game's picture (`copy`, sw x sh, taken over) as it is shown at dw x dh: through the CRT filter
+ * when that is on, else scaled sharp; as it is (the layer enlarges it) when neither works */
+static Scaler *g_px[2];
+static CrtFilter *g_crtf[2];
+static CGImageRef part_image(int part, uint32_t *copy, int sw, int sh, int dw, int dh)
+{
+    CGImageRef img = NULL;
+    if (g_crt_on) img = crt_image(&g_crtf[part], copy, sw, sh, dw, dh);
+    /* a whole number of screen pixels for each of the game's: the layer enlarges it just so */
+    if (img == NULL && dw >= sw && dh >= sh && dw % sw == 0 && dh % sh == 0) return make_image(copy, sw, sh);
+    if (img == NULL) img = scaled_image(&g_px[part], copy, sw, sw, sh, dw, dh);
+    if (img == NULL) return make_image(copy, sw, sh);
+    pix_free(copy, (size_t)sw * (size_t)sh);
+    return img;
+}
+
+/* smooth motion: the scaled pictures (the main thread's), the panel of a set and each picture's region */
+typedef struct SmScaled {
+    unsigned serial;
+    int phase, dw, dh;
+    Scaler *sc;
+    CGImageRef img;
+} SmScaled;
+static SmScaled g_smc[HOST_SMOOTH_MAX + 1]; /* [HOST_SMOOTH_MAX]: the panel */
+
+/* `src` scaled sharp to dw x dh, kept in `c` for `serial` and `phase` (c's own reference), or NULL */
+static CGImageRef sm_scaled(SmScaled *c, unsigned serial, int phase, const uint32_t *src, int stride, int sw, int sh,
+                            int dw, int dh)
+{
+    if (c->img != NULL && c->serial == serial && c->phase == phase && c->dw == dw && c->dh == dh) return c->img;
+    if (c->img != NULL) CGImageRelease(c->img);
+    c->img = scaled_image(&c->sc, src, stride, sw, sh, dw, dh);
+    c->serial = serial;
+    c->phase = phase;
+    c->dw = dw;
+    c->dh = dh;
+    return c->img;
+}
+
+/* smooth motion: the game's pointer (w x h, 0xAARRGGBB with alpha 0 or 255) as an image, kept while it is the same */
+static CGImageRef cursor_image(const uint32_t *cur, int w, int h)
+{
+    static CGImageRef img;
+    static uint32_t last[SM_CUR_MAX];
+    static int lw, lh;
+    static CGColorSpaceRef cs;
+    size_t i, n = (size_t)w * (size_t)h;
+    uint32_t *p;
+    CGDataProviderRef dp;
+    if (img != NULL && w == lw && h == lh && memcmp(last, cur, n * sizeof *cur) == 0) return img;
+    if (img != NULL) CGImageRelease(img);
+    img = NULL;
+    if (cs == NULL) cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    p = (uint32_t *)malloc(n * sizeof *p);
+    if (p == NULL) return NULL;
+    for (i = 0; i < n; i++) p[i] = (cur[i] >> 24) ? (cur[i] | 0xFF000000u) : 0u;
+    dp = CGDataProviderCreateWithData(NULL, p, n * 4u, release_pixels);
+    img = CGImageCreate((size_t)w, (size_t)h, 8, 32, (size_t)w * 4u, cs,
+                        kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst, dp, NULL, false,
+                        kCGRenderingIntentDefault);
+    CGDataProviderRelease(dp);
+    memcpy(last, cur, n * sizeof *cur);
+    lw = w;
+    lh = h;
+    return img;
+}
+
+/* the pointer (w x h, 0xAARRGGBB) into `dst` (dw x dh, whose top left is at ox, oy), each of its pixels sx x sy
+ * pixels of `dst`, its top left corner at x, y (for the CRT filter, which works on the game's pixels) */
+static void sm_draw_cursor(uint32_t *dst, int dw, int dh, int ox, int oy, const uint32_t *cur, int w, int h, double x,
+                           double y, double sx, double sy)
+{
+    int cy, cx;
+    for (cy = 0; cy < h; cy++) {
+        int y0 = (int)floor(y + cy * sy + 0.5) - oy, y1 = (int)floor(y + (cy + 1) * sy + 0.5) - oy, yy;
+        if (y0 < 0) y0 = 0;
+        if (y1 > dh) y1 = dh;
+        for (cx = 0; cx < w; cx++) {
+            uint32_t c = cur[cy * w + cx];
+            int x0, x1, xx;
+            if ((c >> 24) == 0u) continue;
+            x0 = (int)floor(x + cx * sx + 0.5) - ox;
+            x1 = (int)floor(x + (cx + 1) * sx + 0.5) - ox;
+            if (x0 < 0) x0 = 0;
+            if (x1 > dw) x1 = dw;
+            for (yy = y0; yy < y1; yy++)
+                for (xx = x0; xx < x1; xx++) dst[(size_t)yy * (size_t)dw + (size_t)xx] = c & 0xFFFFFFu;
+        }
+    }
 }
 
 /* ==== sound (an AudioQueue fed from a ring the game thread fills) ========================================= */
@@ -789,24 +1038,72 @@ static void flags_event(NSEvent *e)
 /* ==== the pointer ======================================================================================== */
 /* In full screen, while the game has the focus, the pointer is captured: the system cursor is hidden and held
  * in place, the motion moves a pointer of our own that cannot leave the picture (the game draws it).  On a
- * second display the system pointer would otherwise wander there, where a click goes to another app. */
+ * second display the system pointer would otherwise wander there, where a click goes to another app.  In a
+ * window a click in the picture captures it the same way (the title bar says so), until Cmd+Shift+M releases it
+ * or the window loses the focus: as on Windows, where it is Alt+M. */
 static int g_captured;
+static int g_click_cap;    /* in a window: captured by a click, until Cmd+Shift+M or the focus goes */
 static NSPoint g_cap_pos;  /* the captured pointer, in view coordinates (top-left origin) */
 static NSPoint g_last_pos; /* where the game's pointer was put last, in view coordinates */
+static NSPoint g_ptr_pos;  /* where the system pointer was seen last, in view coordinates */
+static int g_cap_at_click; /* the capture begins at the click that asks for it */
+
+static int clampi(int v, int lo, int hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* a * b / c, rounded down (c > 0) */
+static int muldiv_floor(int a, int b, int c)
+{
+    long long p = (long long)a * b;
+    return (int)(p >= 0 ? p / c : -((-p + c - 1) / c));
+}
 
 static void send_pos(NSPoint p)
 {
-    NSRect r = [g_view pictureRect];
-    double fx, fy;
-    if (r.size.width <= 1 || r.size.height <= 1) return;
-    g_last_pos = p;
-    fx = (p.x - r.origin.x) * 65535.0 / (r.size.width - 1);
-    fy = (p.y - r.origin.y) * 65535.0 / (r.size.height - 1);
-    if (fx < 0) fx = 0;
-    if (fx > 65535) fx = 65535;
-    if (fy < 0) fy = 0;
-    if (fy > 65535) fy = 65535;
-    rt_mouse_move((int)(fx + 0.5), (int)(fy + 0.5));
+    View v;
+    int vw, vh, fw, fh;
+    double bs, fx, fy;
+    view_pixels(&vw, &vh, &bs);
+    os_unfair_lock_lock(&g_frame_lock);
+    fw = g_fw;
+    fh = g_fh;
+    v = view_of(fw, fh, g_fcw, g_fch);
+    os_unfair_lock_unlock(&g_frame_lock);
+    if (v.split && fw > 0 && fh > 0) {
+        /* the mission view: the pixel of the picture under the pointer, in the panel or in the city, as a
+         * fraction of the whole picture (wide.c maps it back the same way) */
+        int x = (int)floor(p.x * bs), y = (int)floor(p.y * bs), px, py;
+        PxRect r;
+        if (x < v.city.l) {
+            r = v.panel;
+            if (r.r - r.l <= 0 || r.b - r.t <= 0) return;
+            px = clampi(muldiv_floor(x - r.l, PANEL_W, r.r - r.l), 0, PANEL_W - 1);
+            py = clampi(muldiv_floor(y - r.t, PANEL_H, r.b - r.t), 0, PANEL_H - 1);
+        } else {
+            r = v.city;
+            if (r.r - r.l <= 0 || r.b - r.t <= 0) return;
+            px = PANEL_W + clampi(muldiv_floor(x - r.l, v.cw, r.r - r.l), 0, v.cw - 1);
+            py = clampi(muldiv_floor(y - r.t, v.ch, r.b - r.t), 0, v.ch - 1);
+        }
+        g_last_pos = p;
+        rt_mouse_move(clampi((int)(((long long)px * 65536 + 32768) / fw), 0, 65535),
+                      clampi((int)(((long long)py * 65536 + 32768) / fh), 0, 65535));
+        return;
+    }
+    {
+        NSRect r = px_rect(v.pic, bs);
+        if (r.size.width <= 1 || r.size.height <= 1) return;
+        g_last_pos = p;
+        fx = (p.x - r.origin.x) * 65535.0 / (r.size.width - 1);
+        fy = (p.y - r.origin.y) * 65535.0 / (r.size.height - 1);
+        if (fx < 0) fx = 0;
+        if (fx > 65535) fx = 65535;
+        if (fy < 0) fy = 0;
+        if (fy > 65535) fy = 65535;
+        rt_mouse_move((int)(fx + 0.5), (int)(fy + 0.5));
+    }
 }
 
 /* the point of the view at `p` in the global display coordinates CGWarpMouseCursorPosition takes (top-left of
@@ -831,16 +1128,17 @@ static NSPoint clamp_to_picture(NSPoint p)
 
 /* whether the running program uses the mouse (rt_mouse_used): then it draws its own pointer and the system's is
  * hidden over the picture.  A program that does not (the launcher, the intro) gets the system pointer, which
- * hides itself after two seconds without motion, and no capture in full screen. */
+ * hides itself after two seconds without motion, and no capture. */
 static int g_game_mouse;
 
 static void update_capture(void)
 {
-    int want = g_full && g_game_mouse && !g_fs_transition && !g_minimized && !g_modal && !g_in_menu &&
-               NSApp.isActive && g_window.isKeyWindow;
+    int want = (g_full || g_click_cap) && g_game_mouse && !g_fs_transition && !g_minimized && !g_modal &&
+               !g_in_menu && !atomic_load(&g_quit) && NSApp.isActive && g_window.isKeyWindow;
     if (want && !g_captured) {
         /* from the system pointer when it is on the picture, else from where the game's pointer is */
-        NSPoint m = [g_view convertPoint:[g_window mouseLocationOutsideOfEventStream] fromView:nil];
+        NSPoint m = g_cap_at_click ? g_ptr_pos /* where the click was */
+                                   : [g_view convertPoint:[g_window mouseLocationOutsideOfEventStream] fromView:nil];
         g_cap_pos = clamp_to_picture(NSPointInRect(m, [g_view pictureRect]) ? m : g_last_pos);
         CGWarpMouseCursorPosition(view_to_global(g_cap_pos));
         CGAssociateMouseAndMouseCursorPosition(false);
@@ -852,13 +1150,53 @@ static void update_capture(void)
         CGAssociateMouseAndMouseCursorPosition(true);
         [NSCursor unhide];
         g_captured = 0;
+        g_ptr_pos = g_cap_pos;
     }
+}
+
+/* the pointer captured in a window, or released; the title bar says how to release it */
+static void set_click_capture(int on)
+{
+    on = on && !g_full && g_game_mouse;
+    if (on != g_click_cap) {
+        g_click_cap = on;
+        if (g_opt.verbose >= 2) host_log(on ? "mouse: captured by a click" : "mouse: released");
+        g_window.title = on ? APP_CAPTION @" - Mouse captured CMD+SHIFT+M to release" : APP_CAPTION;
+    }
+    update_capture();
 }
 
 /* ==== the view =========================================================================================== */
 @implementation SynView {
-    CALayer *_picture;
+    CALayer *_panel, *_city;       /* the picture (or the mission's panel), and the mission's city view */
+    CALayer *_panelCur, *_cityCur; /* smooth motion: the game's pointer over each part */
     NSCursor *_blank;
+    View _shown;                   /* where the picture was put last */
+    /* the part a layer shows now, when showFrame put it there: the game presents its menus 70 times a second, the
+     * same picture mostly, which is not scaled again */
+    struct {
+        uint32_t *pix;
+        size_t cap;
+        int ok, sw, sh, crt;
+        PxRect r;
+    } _last[2];
+}
+
+static CALayer *part_layer(void)
+{
+    CALayer *l = [CALayer layer];
+    l.magnificationFilter = kCAFilterNearest; /* the pictures come at the size shown; if not, sharp pixels */
+    l.minificationFilter = kCAFilterLinear;
+    l.contentsGravity = kCAGravityResize;
+    l.masksToBounds = YES;
+    l.actions = @{
+        @"contents" : [NSNull null],
+        @"contentsRect" : [NSNull null],
+        @"bounds" : [NSNull null],
+        @"position" : [NSNull null],
+        @"hidden" : [NSNull null]
+    };
+    return l;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame
@@ -868,13 +1206,19 @@ static void update_capture(void)
     self.wantsLayer = YES;
     self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
     self.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-    _picture = [CALayer layer];
-    _picture.magnificationFilter = kCAFilterNearest; /* sharp pixels, as Windows' StretchDIBits draws them */
-    _picture.minificationFilter = kCAFilterLinear;
-    _picture.contentsGravity = kCAGravityResize;
-    _picture.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-    _picture.actions = @{@"contents" : [NSNull null], @"bounds" : [NSNull null], @"position" : [NSNull null]};
-    [self.layer addSublayer:_picture];
+    _panel = part_layer();
+    _city = part_layer();
+    _panelCur = part_layer();
+    _cityCur = part_layer();
+    _panel.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    _city.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    _city.hidden = YES;
+    _panelCur.hidden = YES;
+    _cityCur.hidden = YES;
+    [_panel addSublayer:_panelCur];
+    [_city addSublayer:_cityCur];
+    [self.layer addSublayer:_panel];
+    [self.layer addSublayer:_city];
     img = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
     _blank = [[NSCursor alloc] initWithImage:img hotSpot:NSZeroPoint];
     {
@@ -919,23 +1263,13 @@ static void update_capture(void)
 {
 }
 
-/* the shape of the picture shown last (main thread): 4:3, or w:400 for the widescreen mission view (host.h) */
-static int g_shape_w = 4, g_shape_h = 3;
-
-/* the largest rectangle of the picture's shape in the view, centred, on whole device pixels */
+/* where the picture is in the view (with the mission view, the box around the panel and the city) */
 - (NSRect)pictureRect
 {
-    NSRect b = self.bounds, r;
-    CGFloat w, h;
-    if (b.size.width * g_shape_h >= b.size.height * g_shape_w) {
-        h = b.size.height;
-        w = h * g_shape_w / g_shape_h;
-    } else {
-        w = b.size.width;
-        h = w * g_shape_h / g_shape_w;
-    }
-    r = NSMakeRect((b.size.width - w) / 2, (b.size.height - h) / 2, w, h);
-    return [self backingAlignedRect:r options:NSAlignAllEdgesNearest];
+    int vw, vh;
+    double bs;
+    view_pixels(&vw, &vh, &bs);
+    return px_rect(current_view().pic, bs);
 }
 
 /* --verbose 2: how long showing a frame takes (with the CRT filter it is the most work the UI thread does) */
@@ -1027,91 +1361,252 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
     return make_image(out, dw, dh);
 }
 
+/* a part's layer at `r` with `img`, of which it shows `crop` (in fractions) */
+static void part_show(CALayer *l, PxRect r, double bs, CGImageRef img, CGRect crop)
+{
+    l.frame = px_rect(r, bs);
+    l.contents = (__bridge id)img;
+    l.contentsRect = crop;
+    l.hidden = NO;
+}
+
+/* the pointer's layer in the part at `box`: `img` with its top left at x, y of the view (screen pixels), w x h */
+static void cursor_show(CALayer *l, PxRect box, double bs, CGImageRef img, double x, double y, double w, double h)
+{
+    l.frame = NSMakeRect((x - box.l) / bs, (y - box.t) / bs, w / bs, h / bs);
+    l.contents = (__bridge id)img;
+    l.hidden = NO;
+}
+
+/* the picture went elsewhere in the view: the pointer's rectangle and its confinement follow */
+- (void)placed:(const View *)v
+{
+    if (memcmp(v, &_shown, sizeof *v) == 0) return;
+    _shown = *v;
+    [self.window invalidateCursorRectsForView:self];
+    if (g_captured) {
+        g_cap_pos = clamp_to_picture(g_cap_pos);
+        send_pos(g_cap_pos);
+    }
+}
+
+/* smooth motion: the set `set` at `u` of its step into the panel and the city of `v` (as win32_main.c's
+ * sm_paint).  The set is marked busy, so its pictures stay while this reads them. */
+- (void)showSmooth:(int)set at:(double)u view:(const View *)v scale:(double)bs
+{
+    const SmSet *s = &g_sms[set];
+    HostMotion m = s->m;
+    int phase, pw, ph, cwp, chp, rw = m.region_w, rh = m.region_h, W = s->w, cw = s->cw, ch = s->ch, over_city;
+    double fx, fy, sx, sy, ps, mx, my;
+    const uint32_t *pic;
+    NSPoint p = g_captured ? g_cap_pos : g_ptr_pos;
+    CGRect unit = CGRectMake(0, 0, 1, 1);
+    pw = v->panel.r - v->panel.l;
+    ph = v->panel.b - v->panel.t;
+    cwp = v->city.r - v->city.l;
+    chp = v->city.b - v->city.t;
+    if (pw <= 0 || ph <= 0 || cwp <= 0 || chp <= 0 || cw <= 0 || ch <= 0 || rw < cw || rh < ch) return;
+    phase = (int)(u * m.phases);
+    if (phase > m.phases - 1) phase = m.phases - 1;
+    if (phase < 0) phase = 0;
+    pic = s->pic[phase];
+    /* where the city view is in the region now (game pixels) */
+    fx = m.ox - (1.0 - u) * s->from_x;
+    fy = m.oy - (1.0 - u) * s->from_y;
+    mx = p.x * bs;
+    my = p.y * bs;
+    over_city = mx >= v->city.l;
+    sx = (double)cwp / cw;
+    sy = (double)chp / ch;
+    ps = (double)pw / PANEL_W;
+    if (g_crt_on) {
+        /* the CRT filter works on the game's pixels: the parts at the game's size, the city view at the nearest
+         * whole pixel of its way, the pointer drawn into them */
+        int gx = (int)floor(fx + 0.5), gy = (int)floor(fy + 0.5), y;
+        uint32_t *tp = pix_alloc((size_t)PANEL_W * PANEL_H), *tc = pix_alloc((size_t)cw * (size_t)ch);
+        CGImageRef ip, ic;
+        if (tp == NULL || tc == NULL) {
+            free(tp);
+            free(tc);
+            return;
+        }
+        if (gx > rw - cw) gx = rw - cw;
+        if (gy > rh - ch) gy = rh - ch;
+        if (gx < 0) gx = 0;
+        if (gy < 0) gy = 0;
+        for (y = 0; y < PANEL_H; y++)
+            memcpy(tp + y * PANEL_W, s->pic[m.phases - 1] + (size_t)y * (size_t)W, PANEL_W * sizeof *tp);
+        for (y = 0; y < ch; y++)
+            memcpy(tc + (size_t)y * (size_t)cw, pic + (size_t)(gy + y) * (size_t)W + PANEL_W + gx, (size_t)cw * sizeof *tc);
+        if (m.cursor != NULL) { /* at the scale of the part its hot spot is over, on both parts (in their pixels) */
+            double cs = over_city ? sx : ps, ct = over_city ? sy : ps;
+            double x = mx - m.hot_x * cs, yy = my - m.hot_y * ct;
+            sm_draw_cursor(tp, PANEL_W, PANEL_H, 0, 0, m.cursor, m.cursor_w, m.cursor_h, (x - v->panel.l) / ps,
+                           (yy - v->panel.t) / ps, cs / ps, ct / ps);
+            sm_draw_cursor(tc, cw, ch, 0, 0, m.cursor, m.cursor_w, m.cursor_h, (x - v->city.l) / sx, (yy - v->city.t) / sy,
+                           cs / sx, ct / sy);
+        }
+        ip = part_image(0, tp, PANEL_W, PANEL_H, pw, ph);
+        ic = part_image(1, tc, cw, ch, cwp, chp);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        part_show(_panel, v->panel, bs, ip, unit);
+        part_show(_city, v->city, bs, ic, unit);
+        _last[0].ok = _last[1].ok = 0;
+        _panelCur.hidden = YES;
+        _cityCur.hidden = YES;
+        [CATransaction commit];
+        CGImageRelease(ip);
+        CGImageRelease(ic);
+        return;
+    }
+    {
+        /* the parts scaled: the panel once a set, each picture's region once; the city view is the part of the
+         * region at its place, to the screen pixel */
+        int dw = (int)floor(rw * sx + 0.5), dh = (int)floor(rh * sy + 0.5);
+        int X = (int)floor(fx * sx + 0.5), Y = (int)floor(fy * sy + 0.5);
+        CGImageRef pan, reg, cur = NULL;
+        if (dw < cwp || dh < chp) return;
+        pan = sm_scaled(&g_smc[HOST_SMOOTH_MAX], m.serial, 0, s->pic[m.phases - 1], W, PANEL_W, PANEL_H, pw, ph);
+        reg = sm_scaled(&g_smc[phase], m.serial, phase, pic + PANEL_W, W, rw, rh, dw, dh);
+        if (pan == NULL || reg == NULL) return;
+        if (X > dw - cwp) X = dw - cwp;
+        if (Y > dh - chp) Y = dh - chp;
+        if (X < 0) X = 0;
+        if (Y < 0) Y = 0;
+        if (m.cursor != NULL) cur = cursor_image(m.cursor, m.cursor_w, m.cursor_h);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _last[0].ok = _last[1].ok = 0;
+        part_show(_panel, v->panel, bs, pan, unit);
+        part_show(_city, v->city, bs, reg,
+                  CGRectMake((double)X / dw, (double)Y / dh, (double)cwp / dw, (double)chp / dh));
+        if (cur != NULL) { /* at the scale of the part its hot spot is over, on both parts */
+            double cs = over_city ? sx : ps, ct = over_city ? sy : ps;
+            double x = floor(mx - m.hot_x * cs + 0.5), y = floor(my - m.hot_y * ct + 0.5);
+            cursor_show(_panelCur, v->panel, bs, cur, x, y, m.cursor_w * cs, m.cursor_h * ct);
+            cursor_show(_cityCur, v->city, bs, cur, x, y, m.cursor_w * cs, m.cursor_h * ct);
+        } else {
+            _panelCur.hidden = YES;
+            _cityCur.hidden = YES;
+        }
+        [CATransaction commit];
+    }
+}
+
 - (void)showFrame
 {
     uint64_t t0 = host_time_us();
-    NSRect r, px;
-    int fw, fh, dw, dh, mv = 0, fade = 256, keep_n = 0, sw, sh;
+    View v;
+    double bs, u = 0.0;
+    int vw, vh, fw, fh, n = 0, i, set, mv = 0, fade = 256, keep_n = 0;
     char path[1100];
-    uint32_t *src;
-    CGImageRef img = NULL;
-    static uint32_t cur[SM_CUR_MAX];
-    HostMotion cm;
-    int smooth;
+    struct {
+        int sx, sw, sh;
+        PxRect r;
+        uint32_t *copy;
+    } part[2];
+    CGImageRef img[2] = {NULL, NULL};
     [self checkGameMouse];
+    view_pixels(&vw, &vh, &bs);
     os_unfair_lock_lock(&g_frame_lock);
-    src = sm_frame(t0, &fw, &fh, cur, &cm);
-    smooth = src != NULL;
-    if (!smooth) {
-        fw = g_fw;
-        fh = g_fh;
-        src = fw > 0 ? (uint32_t *)malloc((size_t)fw * (size_t)fh * 4u) : NULL;
-        if (src != NULL) memcpy(src, g_frame, (size_t)fw * (size_t)fh * 4u);
-    }
-    if (!smooth && g_hd_on && g_movie_dir[0] && g_mv_on && fw == MV_W && fh == MV_H) {
-        mv = 1;
-        memcpy(path, g_mv_path, sizeof path);
-        fade = g_mv_fade;
-        keep_n = g_mv_keep_n;
-        if (keep_n > 0) {
-            memcpy(g_mv_mask, g_mv_keep, sizeof g_mv_mask);
-            memcpy(g_mv_game, g_frame, sizeof g_mv_game);
+    sm_advance(t0, 0);
+    fw = g_fw;
+    fh = g_fh;
+    v = view_of(fw, fh, g_fcw, g_fch);
+    set = v.split ? g_sm_show : -1;
+    if (set >= 0) {
+        g_sm_busy = set;
+        u = sm_progress(t0);
+    } else if (fw > 0 && fh > 0) {
+        /* the parts are copied: the game goes on while they are scaled */
+        n = v.split ? 2 : 1;
+        part[0].sx = 0;
+        part[0].sw = v.split ? PANEL_W : fw;
+        part[0].sh = v.split ? PANEL_H : fh;
+        part[0].r = v.split ? v.panel : v.pic;
+        part[1].sx = PANEL_W;
+        part[1].sw = v.cw;
+        part[1].sh = v.ch;
+        part[1].r = v.city;
+        for (i = 0; i < n; i++) {
+            int y;
+            if (part[i].sh > fh) part[i].sh = fh;
+            part[i].copy = pix_alloc((size_t)part[i].sw * (size_t)part[i].sh);
+            if (part[i].copy == NULL) continue;
+            for (y = 0; y < part[i].sh; y++)
+                memcpy(part[i].copy + (size_t)y * (size_t)part[i].sw, g_frame + (size_t)y * (size_t)fw + part[i].sx,
+                       (size_t)part[i].sw * 4u);
+        }
+        if (n == 1 && g_hd_on && g_movie_dir[0] && g_mv_on && fw == MV_W && fh == MV_H) {
+            mv = 1;
+            memcpy(path, g_mv_path, sizeof path);
+            fade = g_mv_fade;
+            keep_n = g_mv_keep_n;
+            if (keep_n > 0) {
+                memcpy(g_mv_mask, g_mv_keep, sizeof g_mv_mask);
+                memcpy(g_mv_game, g_frame, sizeof g_mv_game);
+            }
         }
     }
     os_unfair_lock_unlock(&g_frame_lock);
-    if (src == NULL) return;
-    /* the picture's shape: the widescreen mission view is w:400 with square pixels, everything else 4:3 */
-    sw = fh == 400 && fw >= 640 ? fw : 4;
-    sh = fh == 400 && fw >= 640 ? 400 : 3;
-    if (sw != g_shape_w || sh != g_shape_h) {
-        g_shape_w = sw;
-        g_shape_h = sh;
-        [self.window invalidateCursorRectsForView:self];
-        if (g_captured) {
-            g_cap_pos = clamp_to_picture(g_cap_pos);
-            send_pos(g_cap_pos);
+    if (set < 0 && n == 0) return;
+    [self placed:&v];
+    if (set >= 0) {
+        [self showSmooth:set at:u view:&v scale:bs];
+        os_unfair_lock_lock(&g_frame_lock);
+        g_sm_busy = -1;
+        os_unfair_lock_unlock(&g_frame_lock);
+        if (g_opt.verbose >= 2) show_stats(t0, vw, vh);
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        int dw = part[i].r.r - part[i].r.l, dh = part[i].r.b - part[i].r.t;
+        size_t np = (size_t)part[i].sw * (size_t)part[i].sh;
+        if (part[i].copy == NULL) continue;
+        if (mv && (img[i] = movie_image(dw, dh, fade, keep_n, path)) != NULL) {
+            pix_free(part[i].copy, np);
+            _last[i].ok = 0;
+            continue;
         }
-    }
-    r = [self pictureRect];
-    if (smooth && r.size.width > 1 && r.size.height > 1) {
-        /* the game's pointer, at the mouse */
-        NSPoint p = g_captured ? g_cap_pos : clamp_to_picture([self convertPoint:[self.window mouseLocationOutsideOfEventStream]
-                                                                       fromView:nil]);
-        sm_draw_cursor(src, fw, fh, &cm, (int)floor((p.x - r.origin.x) * fw / r.size.width),
-                       (int)floor((p.y - r.origin.y) * fh / r.size.height));
-    }
-    px = [self convertRectToBacking:r];
-    dw = (int)(px.size.width + 0.5);
-    dh = (int)(fabs(px.size.height) + 0.5);
-    if (mv && (img = movie_image(dw, dh, fade, keep_n, path)) != NULL) {
-        free(src);
-        src = NULL;
-    }
-    if (img == NULL && g_crt_on && dw > 0 && dh > 0) {
-        uint32_t *dst;
-        if (g_crt == NULL) g_crt = crt_create();
-        if (g_crt != NULL && crt_prepare(g_crt, src, fw, fh, dw, dh) &&
-            (dst = (uint32_t *)malloc((size_t)dw * (size_t)dh * 4u)) != NULL) {
-            /* the rows in chunks over all cores: about 35 ms a full-screen frame on one */
-            size_t chunks = (size_t)(dh + CRT_CHUNK_ROWS - 1) / CRT_CHUNK_ROWS;
-            CrtFilter *crt = g_crt;
-            dispatch_apply(chunks, DISPATCH_APPLY_AUTO, ^(size_t i) {
-              int y0 = (int)i * CRT_CHUNK_ROWS, y1 = y0 + CRT_CHUNK_ROWS < dh ? y0 + CRT_CHUNK_ROWS : dh;
-              crt_render_rows(crt, dst + (size_t)y0 * (size_t)dw, dw, y0, y1);
-            });
-            img = make_image(dst, dw, dh);
-            free(src);
-            src = NULL;
+        if (_last[i].ok && _last[i].sw == part[i].sw && _last[i].sh == part[i].sh && _last[i].crt == g_crt_on &&
+            memcmp(&_last[i].r, &part[i].r, sizeof part[i].r) == 0 && memcmp(_last[i].pix, part[i].copy, np * 4u) == 0) {
+            pix_free(part[i].copy, np); /* the layer shows just this */
+            continue;
         }
+        _last[i].ok = 0;
+        if (np > _last[i].cap) {
+            uint32_t *b = (uint32_t *)realloc(_last[i].pix, np * 4u);
+            if (b != NULL) {
+                _last[i].pix = b;
+                _last[i].cap = np;
+            }
+        }
+        if (np <= _last[i].cap) {
+            memcpy(_last[i].pix, part[i].copy, np * 4u);
+            _last[i].sw = part[i].sw;
+            _last[i].sh = part[i].sh;
+            _last[i].crt = g_crt_on;
+            _last[i].r = part[i].r;
+            _last[i].ok = 1;
+        }
+        img[i] = part_image(i, part[i].copy, part[i].sw, part[i].sh, dw, dh);
     }
-    if (img == NULL) img = make_image(src, fw, fh);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _picture.frame = r;
-    _picture.contents = (__bridge id)img;
+    if (img[0] != NULL) part_show(_panel, part[0].r, bs, img[0], CGRectMake(0, 0, 1, 1));
+    if (n == 2 && img[1] != NULL)
+        part_show(_city, part[1].r, bs, img[1], CGRectMake(0, 0, 1, 1));
+    else if (n == 1) {
+        _city.hidden = YES;
+        _last[1].ok = 0;
+    }
+    _panelCur.hidden = YES;
+    _cityCur.hidden = YES;
     [CATransaction commit];
-    CGImageRelease(img);
-    if (g_opt.verbose >= 2) show_stats(t0, dw, dh);
+    CGImageRelease(img[0]);
+    CGImageRelease(img[1]);
+    if (g_opt.verbose >= 2) show_stats(t0, vw, vh);
 }
 
 - (void)setFrameSize:(NSSize)size
@@ -1126,6 +1621,8 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
 - (void)viewDidChangeBackingProperties
 {
     [super viewDidChangeBackingProperties];
+    apply_wide(); /* the view has another number of screen pixels */
+    apply_smooth();
     [self showFrame];
 }
 
@@ -1142,6 +1639,7 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
     if (used == g_game_mouse) return;
     g_game_mouse = used;
     [self.window invalidateCursorRectsForView:self];
+    if (!used) set_click_capture(0);
     update_capture();
     if (!used) [self performSelector:@selector(idleHide) withObject:nil afterDelay:2.0];
 }
@@ -1154,8 +1652,29 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
 }
 
 /* ---- keyboard ---- */
+/* Control or Command with + (or =), - and 0, on the main keys or the keypad: the zoom, not for the game */
+static int zoom_key(NSEvent *e)
+{
+    NSString *c = e.charactersIgnoringModifiers;
+    unichar ch = c.length > 0 ? [c characterAtIndex:0] : 0;
+    if (e.keyCode == 0x45 || (e.keyCode != 0x4E && e.keyCode != 0x52 && (ch == '+' || ch == '='))) {
+        if (!e.isARepeat) set_zoom(g_zoom + 1);
+    } else if (e.keyCode == 0x4E || (e.keyCode != 0x52 && (ch == '-' || ch == '_'))) {
+        if (!e.isARepeat) set_zoom(g_zoom - 1);
+    } else if (e.keyCode == 0x52 || ch == '0') {
+        set_zoom(0);
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
 - (void)keyDown:(NSEvent *)e
 {
+    if ((e.modifierFlags & NSEventModifierFlagControl) && !(e.modifierFlags & NSEventModifierFlagOption) && zoom_key(e)) {
+        mods_used(); /* Control with + - 0 that did not come as a key equivalent (the keypad's) */
+        return;
+    }
     key_event(e, 1);
 }
 
@@ -1172,6 +1691,12 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
 /* key presses with Control come here before keyDown; they are the game's (Cmd ones go on to the menus) */
 - (BOOL)performKeyEquivalent:(NSEvent *)e
 {
+    if (e.type == NSEventTypeKeyDown && self.window.firstResponder == self &&
+        (e.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand)) &&
+        !(e.modifierFlags & NSEventModifierFlagOption) && zoom_key(e)) {
+        mods_used(); /* the Control held belongs to the zoom */
+        return YES;
+    }
     if (e.type == NSEventTypeKeyDown && !(e.modifierFlags & NSEventModifierFlagCommand) &&
         self.window.firstResponder == self) {
         key_event(e, 1);
@@ -1191,6 +1716,7 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
         if (g_sm_show >= 0) request_show();
         return;
     }
+    g_ptr_pos = [self convertPoint:e.locationInWindow fromView:nil];
     if (!g_game_mouse) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(idleHide) object:nil];
         [self performSelector:@selector(idleHide) withObject:nil afterDelay:2.0];
@@ -1207,6 +1733,12 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
 {
     [self movedTo:e];
     if (b != g_buttons) {
+        /* as on Windows: a click in the window takes the pointer in */
+        if (b && !g_buttons && !g_full && !g_click_cap && g_game_mouse) {
+            g_cap_at_click = 1;
+            set_click_capture(1);
+            g_cap_at_click = 0;
+        }
         g_buttons = b;
         rt_mouse_buttons(b);
     }
@@ -1282,6 +1814,47 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
     [self buttons:g_buttons & ~4 event:e];
 }
 
+/* the wheel zooms the mission's city view: forward closer, a notch a step (a trackpad: two fingers up) */
+- (void)scrollWheel:(NSEvent *)e
+{
+    static double acc;
+    double d = e.scrollingDeltaY;
+    if (e.directionInvertedFromDevice) d = -d;
+    if (e.hasPreciseScrollingDeltas) {
+        if (e.momentumPhase != NSEventPhaseNone) return; /* the glide after the fingers left */
+        if (e.phase == NSEventPhaseBegan) acc = 0;
+        acc += d;
+        while (acc >= 40) {
+            acc -= 40;
+            set_zoom(g_zoom + 1);
+        }
+        while (acc <= -40) {
+            acc += 40;
+            set_zoom(g_zoom - 1);
+        }
+    } else if (d > 0) {
+        set_zoom(g_zoom + 1);
+    } else if (d < 0) {
+        set_zoom(g_zoom - 1);
+    }
+}
+
+/* a pinch on a trackpad zooms too: a step for each 12% */
+- (void)magnifyWithEvent:(NSEvent *)e
+{
+    static double acc;
+    if (e.phase == NSEventPhaseBegan) acc = 0;
+    acc += e.magnification;
+    while (acc >= 0.12) {
+        acc -= 0.12;
+        set_zoom(g_zoom + 1);
+    }
+    while (acc <= -0.12) {
+        acc += 0.12;
+        set_zoom(g_zoom - 1);
+    }
+}
+
 /* no context menu: a right click is the game's */
 - (NSMenu *)menuForEvent:(NSEvent *)e
 {
@@ -1293,23 +1866,85 @@ static CGImageRef movie_image(int dw, int dh, int fade, int keep_n, const char *
 #ifdef SYN_DEVTEST
 void macos_state(char *out, size_t n)
 {
+    View v = current_view();
     snprintf(out, n,
              "gamemouse=%d full=%d captured=%d modal=%d minimized=%d menu=%d crt=%d wide=%d hd=%d movies=%d "
-             "frame=%dx%d movie=%d buttons=%d active=%d key=%d",
+             "frame=%dx%d movie=%d buttons=%d active=%d key=%d zoom=%d clickcap=%d smooth=%d city=%dx%d "
+             "panel=%d,%d-%d,%d cityat=%d,%d-%d,%d title=\"%s\"",
              g_game_mouse, g_full, g_captured, g_modal, g_minimized, g_in_menu, g_crt_on, g_wide_on, g_hd_on,
-             g_movie_dir[0] != 0, g_fw, g_fh, g_mv_on, g_buttons, NSApp.isActive ? 1 : 0, g_window.isKeyWindow ? 1 : 0);
+             g_movie_dir[0] != 0, g_fw, g_fh, g_mv_on, g_buttons, NSApp.isActive ? 1 : 0, g_window.isKeyWindow ? 1 : 0,
+             g_zoom, g_click_cap, g_sm_show >= 0, g_fcw, g_fch, v.panel.l, v.panel.t, v.panel.r, v.panel.b, v.city.l,
+             v.city.t, v.city.r, v.city.b, g_window.title.UTF8String);
 }
 #endif
 
-/* the widescreen mission view fills the view (the window, or the screen in full screen): the core is told its
- * shape */
+/* how much city, in game pixels, fits beside the panel at a zoom level (at 0 the 400 lines fill the height, as
+ * the panel does); cw x ch: the view in screen pixels */
+static void view_size(int cw, int ch, int level, int *vw, int *vh)
+{
+    double f = fit_scale(cw, ch), z = zoom_scale(f, level);
+    *vw = *vh = 0;
+    if (f <= 0.0 || z <= 0.0) return;
+    if (level == 0) {
+        *vw = (int)(cw / f) - PANEL_W;
+        *vh = PANEL_H;
+    } else {
+        *vw = (int)((cw - (int)(PANEL_W * f + 0.5)) / z);
+        *vh = (int)(ch / z);
+    }
+}
+
+/* the furthest zoom out: game pixels no smaller than screen pixels, and no more city than the core draws */
+static int zoom_min(int cw, int ch)
+{
+    int level, vw, vh;
+    for (level = 0; level > -8 * ZOOM_STEPS; level--) {
+        view_size(cw, ch, level - 1, &vw, &vh);
+        if (zoom_scale(fit_scale(cw, ch), level - 1) < 1.0 || vw > HOST_VIEW_MAX_W - PANEL_W + 31 ||
+            vh > HOST_VIEW_MAX_H + 15)
+            break;
+    }
+    return level;
+}
+
+/* the mission view fills the view (the window, or the screen in full screen): the core is told how much city
+ * fits beside the panel */
 static void apply_wide(void)
 {
-    NSSize s = g_view != nil ? g_view.bounds.size : NSZeroSize;
-    if (!g_wide_on || s.width < 1 || s.height < 1)
-        rt_set_wide(0, 0);
-    else
-        rt_set_wide((int)(s.width + 0.5), (int)(s.height + 0.5));
+    int cw, ch, vw, vh;
+    double bs;
+    view_pixels(&cw, &ch, &bs);
+    if (!g_wide_on || cw < 1 || ch < 1) {
+        rt_set_view(0, 0);
+        return;
+    }
+    if (g_zoom < 0 && g_zoom < zoom_min(cw, ch)) g_zoom = zoom_min(cw, ch); /* the view is smaller now */
+    view_size(cw, ch, g_zoom, &vw, &vh);
+    rt_set_view(vw, vh);
+}
+
+/* zoom levels: 0 as the view fits, up to ZOOM_MAX closer, further out in steps of 2^(1/6) as far as zoom_min
+ * (the wheel, a pinch, Control or Command with + - 0, the View menu) */
+static void set_zoom(int level)
+{
+    char v[16];
+    int cw, ch;
+    double bs;
+    view_pixels(&cw, &ch, &bs);
+    if (cw < 1 || ch < 1) return;
+    if (level > ZOOM_MAX) level = ZOOM_MAX;
+    if (level < 0 && level < zoom_min(cw, ch)) level = zoom_min(cw, ch);
+    if (level == g_zoom) return;
+    g_zoom = level;
+    if (g_opt.verbose >= 2) {
+        char line[48];
+        snprintf(line, sizeof line, "zoom: level %d", level);
+        host_log(line);
+    }
+    snprintf(v, sizeof v, "%d", level);
+    ini_set("video", "zoom", v);
+    apply_wide();
+    [g_view showFrame];
 }
 
 /* smooth motion, with the widescreen mission view: about one picture for each refresh of the screen during a step
@@ -1485,6 +2120,30 @@ static void about(void)
     [g_view showFrame];
 }
 
+- (void)toggleCapture:(id)sender
+{
+    (void)sender;
+    set_click_capture(!g_click_cap);
+}
+
+- (void)zoomIn:(id)sender
+{
+    (void)sender;
+    set_zoom(g_zoom + 1);
+}
+
+- (void)zoomOut:(id)sender
+{
+    (void)sender;
+    set_zoom(g_zoom - 1);
+}
+
+- (void)zoomReset:(id)sender
+{
+    (void)sender;
+    set_zoom(0);
+}
+
 - (void)toggleHd:(id)sender
 {
     (void)sender;
@@ -1500,6 +2159,12 @@ static void about(void)
     if (item.action == @selector(toggleCrt:)) item.state = g_crt_on ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(toggleWide:)) item.state = g_wide_on ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(toggleHd:)) item.state = g_hd_on ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(toggleCapture:)) {
+        item.state = g_click_cap ? NSControlStateValueOn : NSControlStateValueOff;
+        return !g_full && g_game_mouse; /* full screen keeps the pointer on the picture anyway */
+    }
+    if (item.action == @selector(zoomIn:) || item.action == @selector(zoomOut:) || item.action == @selector(zoomReset:))
+        return g_wide_on;
     if (item.action == @selector(toggleSmooth:)) {
         item.state = g_smooth_on ? NSControlStateValueOn : NSControlStateValueOff;
         return g_wide_on; /* only with the widescreen mission view */
@@ -1511,6 +2176,7 @@ static void about(void)
 - (void)windowWillEnterFullScreen:(NSNotification *)n
 {
     g_fs_transition = 1;
+    set_click_capture(0); /* full screen keeps the pointer on the picture anyway; in the window a click captures it */
     update_capture();
 }
 
@@ -1566,6 +2232,7 @@ static void about(void)
 - (void)windowDidResignKey:(NSNotification *)n
 {
     release_all();
+    set_click_capture(0); /* until the next click in the picture */
     update_capture();
 }
 
@@ -1577,6 +2244,7 @@ static void about(void)
 - (void)applicationDidResignActive:(NSNotification *)n
 {
     release_all();
+    set_click_capture(0);
     update_capture();
 }
 
@@ -1606,6 +2274,7 @@ static void about(void)
     g_modal = 0;
     g_minimized = 0;
     rt_set_paused(0);
+    g_click_cap = 0;
     if (g_captured) {
         CGAssociateMouseAndMouseCursorPosition(true);
         [NSCursor unhide];
@@ -1663,6 +2332,12 @@ static void build_menus(AppDelegate *d)
     [view addItem:item(@"Smooth Motion", @selector(toggleSmooth:), @"i", cmd | NSEventModifierFlagShift, d)];
     if (g_movie_dir[0]) /* only with a Movies folder */
         [view addItem:item(@"HD Cutscenes", @selector(toggleHd:), @"h", cmd | NSEventModifierFlagShift, d)];
+    [view addItem:[NSMenuItem separatorItem]];
+    [view addItem:item(@"Zoom In", @selector(zoomIn:), @"+", cmd, d)];
+    [view addItem:item(@"Zoom Out", @selector(zoomOut:), @"-", cmd, d)];
+    [view addItem:item(@"Actual Size", @selector(zoomReset:), @"0", cmd, d)];
+    [view addItem:[NSMenuItem separatorItem]];
+    [view addItem:item(@"Capture Mouse", @selector(toggleCapture:), @"m", cmd | NSEventModifierFlagShift, d)];
     m = [[NSMenuItem alloc] init];
     m.submenu = view;
     [bar addItem:m];
@@ -1856,6 +2531,8 @@ static void start_game_thread(void)
     g_crt_on = ini_get("video", "crt", v, sizeof v) && atoi(v) != 0;
     g_wide_on = !ini_get("video", "widescreen", v, sizeof v) || atoi(v) != 0;
     g_smooth_on = ini_get("video", "smooth", v, sizeof v) && atoi(v) != 0;
+    g_zoom = ini_get("video", "zoom", v, sizeof v) ? clampi(atoi(v), -8 * ZOOM_STEPS, ZOOM_MAX) : 0; /* limited
+                                                                    * further once the view's size is known */
     if (g_movie_dir[0]) {
         g_opt.movie_dir = g_movie_dir;
         g_hd_on = !ini_get("video", "hdmovies", v, sizeof v) || atoi(v) != 0;

@@ -14,6 +14,7 @@
  *   mods:MODS          the modifiers now held (flagsChanged events for each change; "mods:" releases all)
  *   move:X:Y / click:X:Y / rclick:X:Y   the pointer at X, Y (0..1 of the view) / a left / right click there
  *   delta:DX:DY        relative motion (points), as a captured pointer sees it
+ *   wheel:N            N notches of the mouse wheel (forward positive), given to the view
  *   snap:NAME          DIR/NAME_view.png (the view's layers) and DIR/NAME_window.png (the window as composited)
  *   about[:NAME]       opens the About box (snapshot DIR/NAME.png of it when NAME is given) ; aboutok closes it
  *   appearance:dark|light|system   the app's appearance
@@ -29,6 +30,7 @@
 
 #include "../../rt/host.h"
 
+extern FILE *g_logfile; /* posix_sys.c */
 static NSWindow *g_win;
 static NSView *g_v;
 static NSString *g_dir, *g_about_name;
@@ -48,6 +50,7 @@ static void later(double ms, void (^b)(void))
 static void dlog(NSString *s)
 {
     host_log([@"devtest: " stringByAppendingString:s].UTF8String);
+    if (g_logfile != NULL) fflush(g_logfile); /* the log tells what happened also when the app is killed */
 }
 
 static void write_png(NSBitmapImageRep *rep, NSString *name)
@@ -207,6 +210,11 @@ static void run_action(NSString *act)
         }
     } else if ([k isEqualToString:@"delta"]) {
         mouse(kCGEventMouseMoved, global_point(0.5, 0.5), kCGMouseButtonLeft, a[1].intValue, a[2].intValue);
+    } else if ([k isEqualToString:@"wheel"]) {
+        CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, a[1].intValue);
+        NSEvent *ne = [NSEvent eventWithCGEvent:e];
+        CFRelease(e);
+        if (ne != nil) [g_v scrollWheel:ne];
     } else if ([k isEqualToString:@"snap"]) {
         snap_view([a[1] stringByAppendingString:@"_view.png"]);
         snap_window(g_win, [a[1] stringByAppendingString:@"_window.png"]);
@@ -271,6 +279,8 @@ void devtest_start(NSWindow *window, NSView *view)
     g_dir = env[@"SYN_TEST_DIR"] ?: NSTemporaryDirectory();
     [NSFileManager.defaultManager createDirectoryAtPath:g_dir withIntermediateDirectories:YES attributes:nil error:nil];
     if (script == nil) return;
+    [NSApp activateIgnoringOtherApps:YES]; /* the script's keys go to the key window */
+    [window makeKeyAndOrderFront:nil];
     for (NSString *item in [script componentsSeparatedByString:@";"]) {
         NSRange c = [item rangeOfString:@":"];
         NSString *act;

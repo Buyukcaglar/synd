@@ -92,16 +92,16 @@ written to, both go to `%LOCALAPPDATA%\Syndicate64` (Windows) or `~/Library/Appl
 | CRT scanlines (off at first, remembered) | Alt+S, or the window menu | Cmd+Shift+S, or View > CRT Scanlines |
 | Widescreen missions (on at first, remembered) | Alt+W, or the window menu | Cmd+Shift+W, or View > Widescreen Missions |
 | Smooth motion (with widescreen missions; off at first, remembered) | Alt+I, or the window menu | Cmd+Shift+I, or View > Smooth Motion |
-| Zoom in a mission (remembered) | mouse wheel, or Ctrl with + and -; Ctrl+0 back | |
-| Release the captured mouse (and capture it again) | Alt+M | |
+| Zoom in a mission (remembered) | mouse wheel, or Ctrl with + and -; Ctrl+0 back | mouse wheel, two fingers or a pinch on a trackpad, Ctrl or Cmd with + and -; Ctrl+0 or Cmd+0 back; also in the View menu |
+| Release the captured mouse (and capture it again) | Alt+M | Cmd+Shift+M, or View > Capture Mouse |
 | HD cutscenes (with a `Movies` folder; remembered) | Alt+H, or the window menu | Cmd+Shift+H, or View > HD Cutscenes |
 | About | the window menu (Alt+Space) | the app menu |
 | The game's Alt key | Alt | Option |
 | Right button | right click | right click or Ctrl+click |
 
 In full screen the pointer stays on the picture while the game has the focus (free in menus, dialogs and when
-you switch to another program).  On Windows a click in the window also captures the pointer there (the title
-bar says so) until Alt+M releases it or the window loses the focus.  The game pauses while a dialog is open or the window is minimized.  The
+you switch to another program).  In a window a click in the picture also captures the pointer there (the title
+bar says so) until Alt+M (on the Mac: Cmd+Shift+M) releases it or the window loses the focus.  The game pauses while a dialog is open or the window is minimized.  The
 window, the menus and the About box follow the system's dark or light mode.  On a Mac laptop the function keys
 need Fn unless they are set to act as standard function keys.
 
@@ -120,7 +120,7 @@ anywhere in the wide view.  Known limits: what the game draws on top of the view
 inside the original 512-pixel part; at the edge of a map the columns beyond the game's scroll limit are shown
 but cannot be clicked.
 
-New in 1.2, on Windows: in a mission the mouse wheel, or Ctrl with + and -, zooms the city view around the
+New in 1.2: in a mission the mouse wheel, or Ctrl with + and - (on the Mac also Cmd, and a pinch), zooms the city view around the
 pointer in small steps (each about 12%): from where the 400 lines of the picture fit the window, up to three
 steps closer and out until a game pixel would be smaller than a screen pixel (at most 2560x1200 game pixels of
 city, with more lines above and below as well).  Ctrl+0 goes back.  The agents' panel keeps its size, and every
