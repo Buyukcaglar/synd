@@ -26,7 +26,8 @@ VARS = {'cam_x': ('jump', 0x470000), 'cam_y': ('jump', 0x470002), 'ring_x': ('ju
         'min_x': ('jump', 0x48be32), 'min_y': ('jump', 0x48be34), 'max_x': ('jump', 0x48be36),
         'max_y': ('jump', 0x48be38), 'grid': ('sprites', 0x47010e),
         'mouse_x': ('ptrpos', 0x445390), 'mouse_y': ('ptrpos', 0x445392), 'shape': ('pointer', 0x445324),
-        'ptr_x': ('pointer', 0x44505c), 'ptr_y': ('pointer', 0x445060)}
+        'ptr_x': ('pointer', 0x44505c), 'ptr_y': ('pointer', 0x445060),
+        'rows': ('sprites', 0x44a8bc)}
 
 
 def load(mod):

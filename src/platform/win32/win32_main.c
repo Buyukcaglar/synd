@@ -50,7 +50,7 @@
 #include "../../video/crt.h"
 
 #define APP_CAPTIONW L"Syndicate Plus 64bit"
-#define APP_VERSIONW L"1.2.0"
+#define APP_VERSIONW L"1.2.1"
 #define ABOUT_URL L"https://github.com/Buyukcaglar/synd"
 #define SC_APP_ABOUT 0x1080u
 #define SC_APP_FULLSCREEN 0x1090u

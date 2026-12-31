@@ -402,6 +402,28 @@ def zoom(ctx):
 
 
 @test()
+def map_corner(ctx):
+    """zoomed out in the map's far corner (public issue #2): the extra views go past the map's edge there, and the
+    game's sprite function must not take what lies before its grid of objects for an object"""
+    # a mission whose map goes that far, in place of the first one
+    game = os.path.join(ctx.dir, 'game')
+    shutil.copytree(frames.GAME_DIR, game)
+    data = os.path.join(game, 'SYNDICAT', 'DATA')
+    shutil.copyfile(os.path.join(data, 'GAME36.DAT'), os.path.join(data, 'GAME01.DAT'))
+    try:
+        r = ctx.run('corner', 47, start=SYN, extra=('--game-dir', game, '--view', '1536:800', '--verbose', '2',
+                                                    '--virtual-time', '100'), codes=(0, 3), every=5000,
+                    inputs=TO_MISSION[:-1] + ['22000:click@5950;18000', '22400:click@1640;35500',
+                                              '22800:click@42000;50000', '23200:rclick@52000;20000',
+                                              '24000:move@40000;0', '32000:move@65535;30000'])
+    finally:
+        shutil.rmtree(game, ignore_errors=True)
+    check('fatal' not in r.log, 'the game stopped: ' + ' '.join(l for l in r.log.splitlines() if 'fatal' in l))
+    cams = [l.split('camera ')[1].split(' ')[0].split(',') for l in r.log.splitlines() if 'wide: camera ' in l]
+    check(any(int(x) >= 200 and int(y) <= 18 for x, y in cams), 'the camera did not reach the corner')
+
+
+@test()
 def smooth_motion(ctx):
     """--smooth 4: a mission comes as sets of pictures, the last one the game's own (as without smooth motion,
     without the pointer) and the ones before it with the walking agents between their places; the game runs as

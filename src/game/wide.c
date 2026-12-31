@@ -81,6 +81,7 @@ typedef struct WideMap {
     uint32_t mouse_x, mouse_y; /* words: the pointer's position */
     uint32_t shape;          /* the pointer's shape */
     uint32_t ptr_x, ptr_y;   /* words: where the pointer function drew it (its top left corner) */
+    uint32_t rows;           /* the rows of tiles the sprites function looks at: pairs of words (see clip_rows) */
 } WideMap;
 
 #define MODULE(m, a, b, c, d, e, f) \
@@ -100,17 +101,17 @@ MODULE(ar_gmain, 40dea0, 40d4d0, 439fc2, 40d1c0, 40dc40, 432dde)
 
 static const WideMap MAPS[] = {
     {&syn_main_module, syn_main_40df10, syn_main_40d450, syn_main_438842, syn_main_40d180, syn_main_40dcb0, syn_main_43165e,
-     0x470000u, 0x470002u, 0x450ab8u, 0x450ab4u, 0x445368u, 0x445370u, 0x48be32u, 0x48be34u, 0x48be36u, 0x48be38u, 0x47010eu, 0x445390u, 0x445392u, 0x445324u, 0x44505cu, 0x445060u},
+     0x470000u, 0x470002u, 0x450ab8u, 0x450ab4u, 0x445368u, 0x445370u, 0x48be32u, 0x48be34u, 0x48be36u, 0x48be38u, 0x47010eu, 0x445390u, 0x445392u, 0x445324u, 0x44505cu, 0x445060u, 0x44a8bcu},
     {&syn_smain_module, syn_smain_40df00, syn_smain_40d440, syn_smain_438732, syn_smain_40d170, syn_smain_40dca0, syn_smain_43154e,
-     0x470000u, 0x470002u, 0x44e2b0u, 0x44e2acu, 0x442b60u, 0x442b68u, 0x48be32u, 0x48be34u, 0x48be36u, 0x48be38u, 0x47010eu, 0x442b88u, 0x442b8au, 0x442b1cu, 0x442854u, 0x442858u},
+     0x470000u, 0x470002u, 0x44e2b0u, 0x44e2acu, 0x442b60u, 0x442b68u, 0x48be32u, 0x48be34u, 0x48be36u, 0x48be38u, 0x47010eu, 0x442b88u, 0x442b8au, 0x442b1cu, 0x442854u, 0x442858u, 0x4480b4u},
     {&syn_gmain_module, syn_gmain_40df00, syn_gmain_40d440, syn_gmain_438732, syn_gmain_40d170, syn_gmain_40dca0, syn_gmain_43154e,
-     0x470000u, 0x470002u, 0x44e314u, 0x44e310u, 0x442bc4u, 0x442bccu, 0x48be32u, 0x48be34u, 0x48be36u, 0x48be38u, 0x47010eu, 0x442becu, 0x442beeu, 0x442b80u, 0x4428b8u, 0x4428bcu},
+     0x470000u, 0x470002u, 0x44e314u, 0x44e310u, 0x442bc4u, 0x442bccu, 0x48be32u, 0x48be34u, 0x48be36u, 0x48be38u, 0x47010eu, 0x442becu, 0x442beeu, 0x442b80u, 0x4428b8u, 0x4428bcu, 0x448118u},
     {&ar_main_module, ar_main_40de90, ar_main_40d4c0, ar_main_43a042, ar_main_40d1b0, ar_main_40dc30, ar_main_432e5e,
-     0x480000u, 0x480002u, 0x463ba0u, 0x463b9cu, 0x455338u, 0x455340u, 0x49be32u, 0x49be34u, 0x49be36u, 0x49be38u, 0x48010eu, 0x455360u, 0x455362u, 0x4552f0u, 0x455020u, 0x455024u},
+     0x480000u, 0x480002u, 0x463ba0u, 0x463b9cu, 0x455338u, 0x455340u, 0x49be32u, 0x49be34u, 0x49be36u, 0x49be38u, 0x48010eu, 0x455360u, 0x455362u, 0x4552f0u, 0x455020u, 0x455024u, 0x45f808u},
     {&ar_smain_module, ar_smain_40dea0, ar_smain_40d4d0, ar_smain_439fc2, ar_smain_40d1c0, ar_smain_40dc40, ar_smain_432dde,
-     0x480000u, 0x480002u, 0x461290u, 0x46128cu, 0x452a28u, 0x452a30u, 0x49be32u, 0x49be34u, 0x49be36u, 0x49be38u, 0x48010eu, 0x452a50u, 0x452a52u, 0x4529e0u, 0x452710u, 0x452714u},
+     0x480000u, 0x480002u, 0x461290u, 0x46128cu, 0x452a28u, 0x452a30u, 0x49be32u, 0x49be34u, 0x49be36u, 0x49be38u, 0x48010eu, 0x452a50u, 0x452a52u, 0x4529e0u, 0x452710u, 0x452714u, 0x45cef8u},
     {&ar_gmain_module, ar_gmain_40dea0, ar_gmain_40d4d0, ar_gmain_439fc2, ar_gmain_40d1c0, ar_gmain_40dc40, ar_gmain_432dde,
-     0x480000u, 0x480002u, 0x4612f8u, 0x4612f4u, 0x452a90u, 0x452a98u, 0x49be32u, 0x49be34u, 0x49be36u, 0x49be38u, 0x48010eu, 0x452ab8u, 0x452abau, 0x452a48u, 0x452778u, 0x45277cu},
+     0x480000u, 0x480002u, 0x4612f8u, 0x4612f4u, 0x452a90u, 0x452a98u, 0x49be32u, 0x49be34u, 0x49be36u, 0x49be38u, 0x48010eu, 0x452ab8u, 0x452abau, 0x452a48u, 0x452778u, 0x45277cu, 0x45cf60u},
 };
 
 /* the shape of the city view: in each direction either larger than the game's view by whole cells (rows), with
@@ -322,6 +323,27 @@ static void fill(Strips *n, int x, int y, int w, int h)
     for (r = 0; r < h; r++) memset(n->pix + (size_t)(y - n->y0 + r) * (size_t)n->rw + (x - n->x0), 0, (size_t)w);
 }
 
+/* The sprites function goes through the objects of the view's tiles in rows: a table gives for each row where it
+ * starts (in tiles from the start of the row before; -1 ends the table) and how many tiles it has, each one to the
+ * right of and above the last.  It checks that a row starts on the map (6 rows or more from its top), but not that
+ * it stays there: near the top a row runs past the start of the grid into the variables before it (the camera's
+ * place is one).  The game's own camera never goes where those are not 0; the extra views do, and anything can come
+ * of an "object" there, up to a sprite the game has no code for (issue #2 of the public repository).  So the rows
+ * are cut where the map ends.  The table is in the program's memory: it is put back with the rest. */
+static void clip_rows(const WideMap *m)
+{
+    int x = (int16_t)RD16(m->cam_x), y = (int16_t)RD16(m->cam_y), i;
+    int at = div_floor(x, 2) + div_floor(y, 2) * 128; /* the row's first tile, as an index of the grid */
+    for (i = 0; i < 64; i++) {
+        uint32_t e = m->rows + 4u * (uint32_t)i;
+        int step = (int16_t)RD16(e), n = (int16_t)RD16(e + 2u), fit;
+        if (step == -1) break;
+        at += step;
+        fit = at < 0 ? 0 : at / 127 + 1; /* a tile further is 127 words before the last */
+        if (n > fit) WR16(e + 2u, (uint32_t)fit);
+    }
+}
+
 /* draws the view `dc` cells to the right of the game's and `dr` rows down; 0 when it would leave the map */
 static int render(const WideMap *m, int dc, int dr, int *saved)
 {
@@ -340,6 +362,7 @@ static int render(const WideMap *m, int dc, int dr, int *saved)
         }
     }
     call(m->cells);
+    clip_rows(m);
     call(m->sprites);
     if (g_label_known) {
         PUSH32(g_label_args[1]);

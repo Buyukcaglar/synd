@@ -129,7 +129,7 @@ if(WIN32)
   target_compile_definitions(synd_headless PRIVATE _CRT_SECURE_NO_WARNINGS)
 elseif(APPLE)
   enable_language(OBJC)
-  set(SYN_VERSION "1.2.0")
+  set(SYN_VERSION "1.2.1")
 
   # the app icon: the badge of res/syndicate-icon.png on a tile of the macOS icon shape, at every size an .icns
   # holds (sips + iconutil)

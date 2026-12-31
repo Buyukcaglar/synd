@@ -57,7 +57,7 @@
 #endif
 
 #ifndef SYN_VERSION
-#define SYN_VERSION "1.2.0"
+#define SYN_VERSION "1.2.1"
 #endif
 #define APP_CAPTION @"Syndicate Plus 64bit"
 #define APP_NAME @"Syndicate64"
